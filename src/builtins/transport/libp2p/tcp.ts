@@ -37,6 +37,8 @@ export interface DNTcpProviderOptions {
   readonly multiaddrEndpointType?: C.TransportType
   readonly endpointToMultiaddr?: (address: unknown) => ReturnType<typeof multiaddr>
   readonly allowEndpoint?: (address: unknown) => boolean
+  readonly filterPublishedMultiaddr?: (address: Multiaddr) => boolean
+  readonly faultTolerantListen?: boolean
   readonly connectionPath?: C.DNConnectionPathInfo
   readonly resolveConnectionPath?: (connection: Connection) => C.DNConnectionPathInfo
 }
@@ -55,8 +57,12 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
   readonly type: C.TransportType
   readonly capabilities: C.DNTransportCapabilities
   private readonly options: DNTcpProviderOptions
+  private advertiseHosts: string[]
+  private listenAddresses: Multiaddr[]
+  private listenPort = 0
   private node: Libp2p | undefined
   private context: C.DNTransportContext | undefined
+  private lanEndpointDispose: C.Dispose | undefined
   private endpointDisposers: C.Dispose[] = []
   private multiaddrDispose: C.Dispose | undefined
   private multiaddrListener: (() => void) | undefined
@@ -64,6 +70,8 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
 
   constructor(options: DNTcpProviderOptions) {
     this.options = options
+    this.advertiseHosts = normalizeHosts(options.advertiseHosts)
+    this.listenAddresses = [...(options.listenAddresses ?? [])]
     this.name = options.name
     this.type = options.type
     this.capabilities = options.capabilities
@@ -81,7 +89,7 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
     this.context = context
     const listen = [
       ...(this.options.listen ? [`/ip4/${this.options.listen.host}/tcp/${this.options.listen.port}`] : []),
-      ...(this.options.listenAddresses?.map((address) => address.toString()) ?? []),
+      ...this.listenAddresses.map((address) => address.toString()),
     ]
     const privateKey = consumeNativeKey(context.localKey, (value) => adaptLibp2pPrivateKey(value))
     if (!privateKey) throw new DNError('PROVIDER_FAILED', 'TCP provider requires an Ed25519 identity key adapter')
@@ -93,25 +101,127 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
       streamMuxers: [yamux()],
       services: { identify: identify() },
       connectionManager: { maxConnections: this.options.maxPending },
+      ...(this.options.faultTolerantListen ? { transportManager: { faultTolerance: 1 } } : {}),
     })
     await this.node.handle(HANDSHAKE_PROTOCOL, (stream, connection) => { void this.handleHandshake(stream, connection) }, { runOnLimitedConnection: true })
     await this.node.handle(BUSINESS_PROTOCOL, (stream, connection) => { void this.handleBusiness(stream, connection) }, { runOnLimitedConnection: true })
     await this.node.start()
     if (this.options.listen) {
-      const port = actualPort(this.node, this.options.listen.port)
-      this.endpointDisposers.push(context.publishEndpoints(this.options.advertiseHosts.map((host) => ({ transport: this.type, address: { host, port } }))))
+      this.listenPort = actualPort(this.node, this.options.listen.port)
+      await this.publishLanEndpoints()
     }
     if (this.options.publishMultiaddrEndpoints) {
       const refresh = () => {
-        const endpoints = this.node?.getMultiaddrs().map((address) => ({ transport: this.options.multiaddrEndpointType ?? this.type, address: address.toString() })) ?? []
-        void this.multiaddrDispose?.()
-        this.multiaddrDispose = endpoints.length > 0 ? context.publishEndpoints(endpoints) : undefined
+        this.publishMultiaddrSnapshot()
       }
       this.multiaddrListener = refresh
       this.node.addEventListener('self:peer:update', refresh)
       this.node.addEventListener('transport:listening', refresh)
       refresh()
     }
+  }
+
+  /**
+   * Dynamically replace advertised LAN hosts without restarting the bound TCP listener.
+   * Recomputes endpoints using the already-bound TCP port and triggers `local-endpoints-updated`.
+   */
+  async updateAdvertiseHosts(hosts: readonly string[]): Promise<void> {
+    const next = normalizeHosts(hosts)
+    if (
+      next.length === this.advertiseHosts.length
+      && next.every((value, index) => value === this.advertiseHosts[index])
+    ) {
+      return
+    }
+    this.advertiseHosts = next
+    if (this.node && this.context && this.options.listen && this.listenPort > 0) {
+      await this.publishLanEndpoints()
+    }
+  }
+
+  /**
+   * Dynamically update extra libp2p listen addresses (used by circuit-relay reservation updates)
+   * without tearing down the libp2p node or active connections.
+   */
+  async updateListenAddresses(addresses: readonly Multiaddr[]): Promise<void> {
+    const next = [...addresses]
+    const prevKeys = new Set(this.listenAddresses.map((addr) => addr.toString()))
+    const nextKeys = new Set(next.map((addr) => addr.toString()))
+    this.listenAddresses = next
+
+    const node = this.node
+    if (!node) return
+
+    const transportManager = (node as unknown as {
+      components?: {
+        transportManager?: {
+          getListeners(): Array<{ getAddrs(): Multiaddr[]; close(): Promise<void> }>
+          listen(addrs: Multiaddr[]): Promise<void>
+        }
+      }
+    }).components?.transportManager
+
+    if (transportManager) {
+      // Close listeners whose configured listen address was removed
+      const removedPrefixes = [...prevKeys].filter((k) => !nextKeys.has(k))
+      if (removedPrefixes.length > 0) {
+        const listeners = transportManager.getListeners()
+        const toClose = listeners.filter((listener) => {
+          const addrs = listener.getAddrs().map((a) => a.toString())
+          if (addrs.length === 0) return false
+          return addrs.some((addr) => removedPrefixes.some((prefix) => addr === prefix || addr.startsWith(`${prefix}/`)))
+        })
+        await Promise.allSettled(toClose.map((listener) => listener.close()))
+      }
+
+      // Listen on newly added addresses
+      const added = next.filter((addr) => !prevKeys.has(addr.toString()))
+      if (added.length > 0) {
+        try {
+          await transportManager.listen(added)
+        } catch (error) {
+          log.error('listen.update.failed name=%j code=%s', this.name, errorCode(error))
+        }
+      }
+    }
+
+    if (this.options.publishMultiaddrEndpoints) {
+      this.publishMultiaddrSnapshot()
+    }
+  }
+
+  private async publishLanEndpoints(): Promise<void> {
+    const context = this.context
+    if (!context || this.listenPort <= 0) return
+    const endpoints: C.DNDeviceEndpoint[] = this.advertiseHosts.map((host) => ({
+      transport: this.type,
+      address: { host, port: this.listenPort },
+    }))
+    if (endpoints.length === 0) {
+      await this.lanEndpointDispose?.()
+      this.lanEndpointDispose = undefined
+      return
+    }
+    this.lanEndpointDispose = context.publishEndpoints(endpoints)
+  }
+
+  private publishMultiaddrSnapshot(): void {
+    const context = this.context
+    if (!context) return
+    const raw = this.node?.getMultiaddrs() ?? []
+    const filtered = this.options.filterPublishedMultiaddr
+      ? raw.filter((address) => this.options.filterPublishedMultiaddr!(address))
+      : raw
+    const endpoints = filtered.map((address) => ({
+      transport: this.options.multiaddrEndpointType ?? this.type,
+      address: address.toString(),
+    }))
+    if (endpoints.length === 0) {
+      void this.multiaddrDispose?.()
+      this.multiaddrDispose = undefined
+      return
+    }
+    this.multiaddrDispose = context.publishEndpoints(endpoints)
   }
 
   async dial(endpoint: C.DNDeviceEndpoint, options: C.DNTransportDialContext): Promise<C.DNTransportConnection> {
@@ -144,6 +254,9 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
 
   async stop(): Promise<void> {
     log.info('provider.stop name=%j', this.name)
+    await this.lanEndpointDispose?.()
+    this.lanEndpointDispose = undefined
+    this.listenPort = 0
     await Promise.all(this.endpointDisposers.map((dispose) => dispose()))
     this.endpointDisposers = []
     if (this.node && this.multiaddrListener) {
@@ -384,6 +497,9 @@ async function readLine<T>(stream: AsyncIterable<Uint8Array | Uint8ArrayList>): 
     state.buffer = combined
     if (state.buffer.indexOf(10) < 0 && state.buffer.byteLength > MAX_CONTROL_FRAME_BYTES) throw new DNError('FRAME_INVALID', 'TCP control frame is too large')
   }
+}
+function normalizeHosts(hosts: readonly string[]): string[] {
+  return [...new Set(hosts.map((host) => host.trim()).filter(Boolean))]
 }
 function isTcpAddress(value: unknown): value is DNTcpAddress { return !!value && typeof value === 'object' && typeof (value as DNTcpAddress).host === 'string' && Number.isInteger((value as DNTcpAddress).port) && (value as DNTcpAddress).port > 0 && (value as DNTcpAddress).port <= 65535 }
 function validBinding(value: Hello): boolean { return value.group.length > 0 && value.group.length <= 64 && (value.usage === 'shared' || value.usage === 'dedicated') }

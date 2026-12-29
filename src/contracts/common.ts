@@ -36,5 +36,5 @@ export interface DNNetworkFailure {
   readonly message: string // sanitized diagnostic; never serialize secrets/stack
 }
 export type CloseInfo =
-  | { readonly kind: 'normal' }
+  | { readonly kind: 'normal'; readonly reason?: string }
   | { readonly kind: 'aborted'; readonly error: DNNetworkFailure }

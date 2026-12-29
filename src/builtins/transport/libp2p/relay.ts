@@ -21,21 +21,24 @@ export class DNRelayTransportProvider<T = unknown> implements C.DNTransportProvi
   readonly type: C.TransportType
   readonly capabilities: C.DNTransportCapabilities
   private readonly delegate: DNTcpTransportProvider
+  private allowed: Multiaddr[]
 
   constructor(options: DNRelayProviderOptions<T>) {
     this.name = options.name
     this.type = options.type
     this.capabilities = options.capabilities
-    const allowed = (options.relayAddresses ?? []).map((address) => multiaddr(address))
+    this.allowed = parseRelays(options.relayAddresses ?? [])
+
     const isAllowed = (address: unknown): boolean => {
-      if (allowed.length === 0 || typeof address !== 'string') return false
+      if (this.allowed.length === 0 || typeof address !== 'string') return false
       const marker = address.indexOf('/p2p-circuit/p2p/')
       if (marker < 0) return false
       try {
         const relay = multiaddr(address.slice(0, marker))
-        return allowed.some((candidate) => candidate.equals(relay))
+        return this.allowed.some((candidate) => candidate.equals(relay))
       } catch { return false }
     }
+
     this.delegate = new DNTcpTransportProvider({
       name: options.name,
       type: options.type,
@@ -46,10 +49,12 @@ export class DNRelayTransportProvider<T = unknown> implements C.DNTransportProvi
       closeTimeoutMs: 5_000,
       allowDial: () => true,
       transportFactories: [tcp(), circuitRelayTransport()],
-      listenAddresses: allowed.map((address) => address.encapsulate('/p2p-circuit')),
+      listenAddresses: this.allowed.map((address) => address.encapsulate('/p2p-circuit')),
       publishMultiaddrEndpoints: true,
       multiaddrEndpointType: options.type,
+      faultTolerantListen: true,
       allowEndpoint: isAllowed,
+      filterPublishedMultiaddr: (address) => isAllowed(address.toString()),
       endpointToMultiaddr: (address) => {
         if (!isAllowed(address)) throw new DNError('ENDPOINT_INVALID', 'Relay endpoint is not allowed')
         return multiaddr(String(address))
@@ -58,14 +63,13 @@ export class DNRelayTransportProvider<T = unknown> implements C.DNTransportProvi
         kind: 'relay',
         mechanism: 'circuit-relay',
         route: 'circuit_relay',
-        ...(allowed[0] ? { relayUrl: allowed[0].toString() } : {}),
       },
       resolveConnectionPath: (connection) => {
         const remoteAddr = connection.remoteAddr?.toString() ?? ''
         const marker = remoteAddr.indexOf('/p2p-circuit')
         const relayUrl = marker > 0
           ? remoteAddr.slice(0, marker)
-          : allowed[0]?.toString()
+          : this.allowed[0]?.toString()
         return {
           kind: 'relay',
           mechanism: 'circuit-relay',
@@ -76,8 +80,42 @@ export class DNRelayTransportProvider<T = unknown> implements C.DNTransportProvi
     })
   }
 
+  /**
+   * Hot-update allowed Circuit Relay multiaddrs (supports empty initial list, additions, and removals).
+   * Updates libp2p circuit-relay reservations and publishes latest `/p2p-circuit` local endpoints.
+   */
+  async setAllowedRelays(relays: readonly string[]): Promise<void> {
+    const next = parseRelays(relays)
+    const unchanged = next.length === this.allowed.length
+      && next.every((addr, index) => addr.equals(this.allowed[index]!))
+    if (unchanged) return
+    this.allowed = next
+    await this.delegate.updateListenAddresses(
+      next.map((address) => address.encapsulate('/p2p-circuit')),
+    )
+  }
+
   canDial(endpoint: C.DNDeviceEndpoint): boolean { return endpoint.transport === this.type && this.delegate.canDial(endpoint) }
   start(context: C.DNTransportContext): Promise<void> { log.info('provider.start'); return this.delegate.start(context) }
   dial(endpoint: C.DNDeviceEndpoint, context: C.DNTransportDialContext): Promise<C.DNTransportConnection> { log.info('dial.start peer=%s', context.expectedPeer); return this.delegate.dial(endpoint, context) }
   stop(): Promise<void> { log.info('provider.stop'); return this.delegate.stop() }
+}
+
+function parseRelays(relays: readonly string[]): Multiaddr[] {
+  const seen = new Set<string>()
+  const parsed: Multiaddr[] = []
+  for (const raw of relays) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    try {
+      const ma = multiaddr(trimmed)
+      const normalized = ma.toString()
+      if (seen.has(normalized)) continue
+      seen.add(normalized)
+      parsed.push(ma)
+    } catch {
+      log.error('relay.invalid_multiaddr value=%j', raw)
+    }
+  }
+  return parsed
 }

@@ -10,6 +10,7 @@ export class DNConnectionManager {
   private readonly options: ConnectionManagerOptions
   private readonly connections = new Map<string, DNManagedConnection>()
   private readonly pendingDials = new Map<string, PendingDial>()
+  private readonly pendingUpgrades = new Map<string, Promise<C.DNUpgradeConnectionResult>>()
   private readonly refreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly deviceFailures = new Map<C.DeviceId, C.DNErrorCode>()
   private pendingAdmissions = 0
@@ -64,6 +65,176 @@ export class DNConnectionManager {
     const connection = await this.acquireSharedConnection(id, normalized)
     this.rememberReconnect(id, normalized)
     return connection.snapshot()
+  }
+
+  /**
+   * Make-Before-Break relay-to-direct upgrade for an active shared connection.
+   * Never interrupts the existing relay connection before a direct candidate is
+   * established and verified (`path.kind === 'direct'`).
+   */
+  async upgradeConnection(id: C.DeviceId, options?: C.DNUpgradeConnectionOptions): Promise<C.DNUpgradeConnectionResult> {
+    this.assertRunning()
+    const group = options?.group ?? 'default'
+    if (group.length === 0 || group.length > this.options.limits.maxGroupLength) {
+      throw new TypeError('Invalid channel group')
+    }
+    const key = `${id}|${group}`
+    const inFlight = this.pendingUpgrades.get(key)
+    if (inFlight) return inFlight
+
+    const task = this.runUpgradeConnection(id, group, options)
+    this.pendingUpgrades.set(key, task)
+    try {
+      return await task
+    } finally {
+      if (this.pendingUpgrades.get(key) === task) {
+        this.pendingUpgrades.delete(key)
+      }
+    }
+  }
+
+  private async runUpgradeConnection(
+    id: C.DeviceId,
+    group: string,
+    options?: C.DNUpgradeConnectionOptions,
+  ): Promise<C.DNUpgradeConnectionResult> {
+    const current = this.findReusableConnection(id, {
+      policy: 'shared',
+      group,
+      deadline: Date.now() + this.options.limits.dialTimeoutMs,
+    }, false)
+    if (!current) {
+      return { upgraded: false, reason: 'no_active_connection' }
+    }
+    if (current.carrier.path?.kind === 'direct') {
+      return {
+        upgraded: false,
+        reason: 'already_direct',
+        previousConnectionId: current.id,
+        connection: current.snapshot(),
+      }
+    }
+
+    const timeoutMs = options?.timeoutMs ?? this.options.limits.dialTimeoutMs
+    const deadline = Date.now() + Math.max(100, timeoutMs)
+    const candidates = this.selectDirectUpgradeCandidates(id, group, options?.transportOrder)
+    if (candidates.length === 0) {
+      return {
+        upgraded: false,
+        reason: 'direct_unavailable',
+        previousConnectionId: current.id,
+      }
+    }
+
+    const probeController = new AbortController()
+    const onStop = () => probeController.abort()
+    this.options.signal.addEventListener('abort', onStop, { once: true })
+
+    let sawRelay = false
+    let lastError: Error | undefined
+
+    try {
+      for (const candidate of candidates) {
+        if (this.stopped || this.options.signal.aborted || current.state !== 'connected' || current.isDraining) {
+          break
+        }
+        if (Date.now() >= deadline) {
+          lastError = new DNError('CONNECT_TIMEOUT', 'Direct upgrade probe timed out')
+          break
+        }
+        let provisional: DNManagedConnection | undefined
+        try {
+          provisional = await this.dialCandidate(
+            candidate,
+            id,
+            probeController.signal,
+            deadline,
+            true,
+          )
+        } catch (error) {
+          lastError = error instanceof Error ? error : new Error(String(error))
+          log.debug('upgrade.probe.failed peer=%s provider=%j code=%s', id, candidate.entry.ref.name, errorCode(lastError))
+          continue
+        }
+
+        const pathKind = provisional.carrier.path?.kind
+        if (pathKind !== 'direct') {
+          if (pathKind === 'relay') sawRelay = true
+          provisional.suppressCloseEvent = true
+          await provisional.close().catch(() => provisional?.abort(new Error('Upgrade probe did not reach direct path')))
+          continue
+        }
+
+        // Re-check current connection & runtime state before atomic Make-Before-Break promotion
+        if (this.stopped || this.options.signal.aborted || current.state !== 'connected' || current.isDraining) {
+          provisional.suppressCloseEvent = true
+          await provisional.close().catch(() => {})
+          return {
+            upgraded: false,
+            reason: current.isDraining ? 'already_direct' : 'no_active_connection',
+            previousConnectionId: current.id,
+          }
+        }
+
+        // Atomically promote direct candidate into primary shared slot and drain old relay connection
+        this.connections.set(provisional.id, provisional)
+        current.markDraining('upgraded_to_direct')
+        this.markReconnectActive(provisional)
+        const snapshot = provisional.snapshot()
+        log.info('connection.upgraded peer=%s old=%s new=%s provider=%j route=%s', id, current.id, provisional.id, candidate.entry.ref.name, snapshot.path?.route ?? 'direct')
+        this.options.emit({ type: 'connection-opened', connection: snapshot })
+        this.options.emit({ type: 'connection-path-updated', connection: snapshot })
+        this.scheduleTrustRefresh(provisional)
+
+        return {
+          upgraded: true,
+          reason: 'upgraded',
+          previousConnectionId: current.id,
+          connection: snapshot,
+        }
+      }
+    } finally {
+      this.options.signal.removeEventListener('abort', onStop)
+    }
+
+    if (sawRelay) {
+      return {
+        upgraded: false,
+        reason: 'probe_still_relay',
+        previousConnectionId: current.id,
+      }
+    }
+    return {
+      upgraded: false,
+      reason: 'failed',
+      previousConnectionId: current.id,
+      ...(lastError ? { error: lastError.message } : {}),
+    }
+  }
+
+  private selectDirectUpgradeCandidates(
+    id: C.DeviceId,
+    group: string,
+    transportOrder?: readonly string[],
+  ): readonly ConnectionCandidate[] {
+    const base = this.selectCandidates(id, {
+      policy: 'shared',
+      group,
+      deadline: Date.now() + this.options.limits.dialTimeoutMs,
+    }).filter((candidate) => candidate.entry.provider.capabilities.multiplex)
+
+    if (transportOrder && transportOrder.length > 0) {
+      const order = new Map(transportOrder.map((name, index) => [name, index]))
+      return base
+        .filter((candidate) => order.has(candidate.entry.ref.name))
+        .sort((a, b) => (order.get(a.entry.ref.name) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.entry.ref.name) ?? Number.MAX_SAFE_INTEGER))
+    }
+
+    return base.filter((candidate) => {
+      const providerType = String(candidate.entry.provider.type).toLowerCase()
+      const endpointType = String(candidate.endpoint.transport).toLowerCase()
+      return !providerType.includes('relay') && !endpointType.includes('relay')
+    })
   }
 
   async accept(entry: TransportEntry, carrier: C.DNTransportConnection): Promise<void> {
@@ -194,11 +365,17 @@ export class DNConnectionManager {
       .filter((connection) => connection.peer.id === id
       && connection.binding.group === options.group
       && connection.binding.usage === 'shared'
+      && connection.state === 'connected'
+      && !connection.isDraining
       && (!options.transport || connection.entry.ref.name === options.transport)
       && (!route?.transports || route.transports.includes(connection.entry.ref.name))
       && this.options.trust.isCurrent(connection.authorization!)
       && (!requireChannel || connection.canReserve('outbound')))
-      .sort((a, b) => (order.get(a.entry.ref.name) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.entry.ref.name) ?? Number.MAX_SAFE_INTEGER))[0]
+      .sort((a, b) => {
+        const directDelta = (a.carrier.path?.kind === 'direct' ? 0 : 1) - (b.carrier.path?.kind === 'direct' ? 0 : 1)
+        if (directDelta !== 0) return directDelta
+        return (order.get(a.entry.ref.name) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.entry.ref.name) ?? Number.MAX_SAFE_INTEGER)
+      })[0]
   }
 
   private async acquireForChannel(id: C.DeviceId, options: NormalizedChannelOptions): Promise<ChannelLease> {
@@ -318,7 +495,7 @@ export class DNConnectionManager {
     throw lastError
   }
 
-  private async dialCandidate(candidate: ConnectionCandidate, id: C.DeviceId, signal: AbortSignal, deadline: number): Promise<DNManagedConnection> {
+  private async dialCandidate(candidate: ConnectionCandidate, id: C.DeviceId, signal: AbortSignal, deadline: number, provisional = false): Promise<DNManagedConnection> {
     if (this.activeDials >= this.options.limits.maxConcurrentDials) throw new DNError('RESOURCE_LIMIT', 'Concurrent dial limit exceeded')
     this.activeDials += 1
     log.info('dial.start peer=%s provider=%j group=%j usage=%s', id, candidate.entry.ref.name, candidate.binding.group, candidate.binding.usage)
@@ -336,13 +513,13 @@ export class DNConnectionManager {
         carrier.abort(new Error('Transport provider is no longer active'))
         throw new DNError(signal.aborted ? 'CANCELLED' : 'PROVIDER_UNAVAILABLE', 'Dial completed after its owner stopped')
       }
-      return await this.admit(candidate.entry, carrier, 'outbound', signal, { deviceId: id, binding: candidate.binding })
+      return await this.admit(candidate.entry, carrier, 'outbound', signal, { deviceId: id, binding: candidate.binding }, provisional)
     } finally {
       this.activeDials -= 1
     }
   }
 
-  private async admit(entry: TransportEntry, carrier: C.DNTransportConnection, direction: C.Direction, signal: AbortSignal, expected?: ConnectionExpectation): Promise<DNManagedConnection> {
+  private async admit(entry: TransportEntry, carrier: C.DNTransportConnection, direction: C.Direction, signal: AbortSignal, expected?: ConnectionExpectation, provisional = false): Promise<DNManagedConnection> {
     const key = `${entry.ref.kind}:${entry.ref.name}:${entry.ref.generation}:${carrier.id}`
     const existing = this.carrierAdmissions.get(key)
     if (existing) {
@@ -352,7 +529,7 @@ export class DNConnectionManager {
       }
       return existing.result
     }
-    const result = this.admitCarrier(entry, carrier, direction, signal, expected)
+    const result = this.admitCarrier(entry, carrier, direction, signal, expected, provisional)
     this.carrierAdmissions.set(key, { carrier, result })
     try {
       const connection = await result
@@ -366,7 +543,7 @@ export class DNConnectionManager {
     }
   }
 
-  private async admitCarrier(entry: TransportEntry, carrier: C.DNTransportConnection, direction: C.Direction, signal: AbortSignal, expected?: ConnectionExpectation): Promise<DNManagedConnection> {
+  private async admitCarrier(entry: TransportEntry, carrier: C.DNTransportConnection, direction: C.Direction, signal: AbortSignal, expected?: ConnectionExpectation, provisional = false): Promise<DNManagedConnection> {
     if (!this.options.providers.isCurrent(entry.ref)) {
       throw new DNError('PROVIDER_UNAVAILABLE', 'Transport provider is no longer active')
     }
@@ -445,11 +622,13 @@ export class DNConnectionManager {
       }
       connection.setAuthorization(grant)
       connection.markConnected()
-      this.connections.set(connection.id, connection)
-      log.info('connection.opened id=%s peer=%s provider=%j direction=%s group=%j usage=%s', connection.id, connection.peer.id, entry.ref.name, direction, connection.binding.group, connection.binding.usage)
-      this.markReconnectActive(connection)
-      this.options.emit({ type: 'connection-opened', connection: connection.snapshot() })
-      this.scheduleTrustRefresh(connection)
+      if (!provisional) {
+        this.connections.set(connection.id, connection)
+        log.info('connection.opened id=%s peer=%s provider=%j direction=%s group=%j usage=%s', connection.id, connection.peer.id, entry.ref.name, direction, connection.binding.group, connection.binding.usage)
+        this.markReconnectActive(connection)
+        this.options.emit({ type: 'connection-opened', connection: connection.snapshot() })
+        this.scheduleTrustRefresh(connection)
+      }
       return connection
     } catch (error) {
       this.finishAdmission(connection, error instanceof Error ? error : new Error(String(error)), direction)
@@ -580,10 +759,12 @@ export class DNConnectionManager {
     return () => { if (!released) { released = true; this.pendingReadBytes -= bytes } }
   }
   private onConnectionClosed(connection: DNManagedConnection, reason: C.CloseInfo): void {
-    if (this.connections.get(connection.id) === connection) this.connections.delete(connection.id)
+    const wasRegistered = this.connections.get(connection.id) === connection
+    if (wasRegistered) this.connections.delete(connection.id)
     const timer = this.refreshTimers.get(connection.id)
     if (timer) clearTimeout(timer)
     this.refreshTimers.delete(connection.id)
+    if (connection.suppressCloseEvent || !wasRegistered) return
     log.info('connection.closed id=%s peer=%s kind=%s code=%s', connection.id, connection.peer.id, reason.kind, reason.kind === 'aborted' ? reason.error.code : '-')
     this.options.emit({ type: 'connection-closed', connection: connection.snapshot(), reason })
     if (reason.kind === 'aborted') {

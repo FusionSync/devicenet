@@ -21,6 +21,10 @@ export class DNManagedConnection {
   readonly peer: C.DNDeviceIdentity
   readonly binding: C.DNConnectionBinding
   private _state: ManagedState = 'pending'
+  private _draining = false
+  private _drainCloseReason: string | undefined
+  private _pendingNormalCloseReason: string | undefined
+  private _suppressCloseEvent = false
   readonly signal: AbortSignal
   readonly closed: Promise<C.CloseInfo>
   private _authorization: Authorization | undefined
@@ -47,7 +51,19 @@ export class DNManagedConnection {
   }
 
   get state(): ManagedState { return this._state }
+  get isDraining(): boolean { return this._draining }
+  get activeChannelCount(): number { return this.slots.size }
+  get suppressCloseEvent(): boolean { return this._suppressCloseEvent }
+  set suppressCloseEvent(value: boolean) { this._suppressCloseEvent = value }
   get authorization(): Authorization | undefined { return this._authorization }
+  markDraining(reason = 'upgraded_to_direct'): void {
+    if (this._state === 'closed' || this._draining) return
+    this._draining = true
+    this._drainCloseReason = reason
+    if (this.slots.size === 0 && this._state === 'connected') {
+      void this.close(reason)
+    }
+  }
   setAuthorization(grant: Authorization): void {
     if (this._state === 'closed') throw new DNError('CONNECTION_LOST', 'Connection is closed')
     this._authorization = grant
@@ -83,7 +99,7 @@ export class DNManagedConnection {
     }
   }
   canReserve(direction: C.Direction): boolean {
-    if (this._state !== 'connected' || !this._authorization) return false
+    if (this._state !== 'connected' || this._draining || !this._authorization) return false
     if (this.binding.usage === 'dedicated' && this.dedicatedConsumed) return false
     if (this.binding.usage === 'dedicated' && direction !== this.direction) return false
     if (this.binding.usage === 'shared' && !this.carrier.capabilities.multiplex && this.slots.size > 0) return false
@@ -99,6 +115,9 @@ export class DNManagedConnection {
       released = true
       this.slots.delete(id)
       releaseBudget()
+      if (this._draining && this.slots.size === 0 && this._state === 'connected') {
+        void this.close(this._drainCloseReason)
+      }
     }
     const slot: ChannelSlot = { id, direction, signal: this.signal, release }
     this.slots.set(id, slot)
@@ -131,8 +150,9 @@ export class DNManagedConnection {
       ...(this._authorization?.expiresAt === undefined ? {} : { trustExpiresAt: this._authorization.expiresAt }),
     }
   }
-  async close(): Promise<void> {
+  async close(reason?: string): Promise<void> {
     if (this._state === 'closed') return
+    if (reason !== undefined) this._pendingNormalCloseReason = reason
     this._state = 'closing'
     const closePromise = Promise.resolve().then(() => this.carrier.close())
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -148,7 +168,9 @@ export class DNManagedConnection {
       this.abort(result.error instanceof Error ? result.error : new Error(String(result.error)))
       return
     }
-    if (this.state !== 'closed') this.finish({ kind: 'normal' })
+    if (this.state !== 'closed') {
+      this.finish(this._pendingNormalCloseReason ? { kind: 'normal', reason: this._pendingNormalCloseReason } : { kind: 'normal' })
+    }
   }
   abort(error?: Error): void {
     if (this._state === 'closed') return
@@ -159,18 +181,21 @@ export class DNManagedConnection {
   finish(reason: C.CloseInfo): void {
     if (this.closedSettled) return
     this.closedSettled = true
+    const finalReason: C.CloseInfo = this._pendingNormalCloseReason !== undefined
+      ? { kind: 'normal', reason: this._pendingNormalCloseReason }
+      : reason
     this._state = 'closed'
     if (!this.admissionSettled) {
       this.admissionSettled = true
-      this.rejectAdmissionPromise(new DNError(reason.kind === 'aborted' ? reason.error.code : 'CONNECTION_LOST', reason.kind === 'aborted' ? reason.error.message : 'Connection closed before admission'))
+      this.rejectAdmissionPromise(new DNError(finalReason.kind === 'aborted' ? finalReason.error.code : 'CONNECTION_LOST', finalReason.kind === 'aborted' ? finalReason.error.message : 'Connection closed before admission'))
     }
     for (const channel of [...this.channels.values()]) {
-      channel.abort(new DNError(reason.kind === 'aborted' ? reason.error.code : 'CONNECTION_LOST', reason.kind === 'aborted' ? reason.error.message : 'Connection closed'))
+      channel.abort(new DNError(finalReason.kind === 'aborted' ? finalReason.error.code : 'CONNECTION_LOST', finalReason.kind === 'aborted' ? finalReason.error.message : 'Connection closed'))
     }
     this.controller.abort()
     for (const slot of [...this.slots.values()]) slot.release()
     this.channels.clear()
     this.slots.clear()
-    this.resolveClosed(reason)
+    this.resolveClosed(finalReason)
   }
 }

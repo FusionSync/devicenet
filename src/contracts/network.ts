@@ -82,12 +82,25 @@ export interface DNConnectOptions extends DialOptions {
   readonly group?: string
   readonly transport?: string
 }
+export interface DNUpgradeConnectionOptions {
+  readonly group?: string
+  readonly transportOrder?: readonly string[]
+  readonly timeoutMs?: number
+}
+export interface DNUpgradeConnectionResult {
+  readonly upgraded: boolean
+  readonly reason: 'upgraded' | 'already_direct' | 'no_active_connection' | 'direct_unavailable' | 'probe_still_relay' | 'failed'
+  readonly previousConnectionId?: string
+  readonly connection?: DNConnectionInfo
+  readonly error?: string
+}
 export interface DNRuntime extends DNDeviceNetwork {
   /** Real facade with only DNDeviceNetwork operations. Do not merely cast runtime as DNDeviceNetwork. */
   readonly api: DNDeviceNetwork
   start(): Promise<void>
   stop(): Promise<void>
   connect(deviceId: DeviceId, options?: DNConnectOptions): Promise<DNConnectionInfo>
+  upgradeConnection(deviceId: DeviceId, options?: DNUpgradeConnectionOptions): Promise<DNUpgradeConnectionResult>
   disconnect(deviceId: DeviceId, options?: DNDisconnectOptions): Promise<void>
   signProof(input: DNIdentityProofInput): Promise<DNIdentityProof>
   revalidateTrust(deviceId?: DeviceId): Promise<void>
