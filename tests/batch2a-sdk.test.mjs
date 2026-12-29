@@ -85,6 +85,19 @@ test('DNRuntime.signProof produces domain-separated Ed25519 proof and stays hidd
       () => runtime.signProof({ purpose: 'UPPERCASE_INVALID', nonce: 'n1', expiresAt: Date.now() + 1000 }),
       (err) => err instanceof DNError && err.code === 'FRAME_INVALID',
     )
+
+    for (const invalidNum of [1e-7, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(
+        () => runtime.signProof({
+          purpose: 'devicenet_register',
+          nonce: 'n-float',
+          expiresAt: Date.now() + 1000,
+          binding: { bad_num: invalidNum },
+        }),
+        (err) => err instanceof DNError && err.code === 'FRAME_INVALID',
+        `Non-safe-integer binding number "${String(invalidNum)}" must be rejected`,
+      )
+    }
   } finally {
     await runtime.stop()
   }
@@ -266,6 +279,141 @@ test('connection-path-updated event fires when carrier notifies path change', as
     assert.equal(updated[0].route, 'webrtc_turn')
     assert.equal(updated[0].relayUrl, 'turn:turn.example.com:3478')
     assert.equal(updated[0].rttMs, 42)
+  } finally {
+    await Promise.all([a.stop(), b.stop()])
+  }
+})
+
+test('shared connection recovery after failover still emits connection-path-updated and stops on force disconnect', async () => {
+  let savedKeyA
+  let savedDevicesA = []
+  const discoveryA = new DNManualDiscoveryProvider({
+    load: () => savedDevicesA,
+    save: (records) => { savedDevicesA = [...records] },
+  })
+  const a = createDeviceNetwork({
+    identityStore: {
+      load: async () => savedKeyA,
+      save: async (bytes) => { savedKeyA = Uint8Array.from(bytes) },
+    },
+    manualDiscovery: discoveryA,
+    reconnect: { enabled: true, initialDelayMs: 50, maxDelayMs: 150 },
+    groups: { default: { transportOrder: ['primary-fail', 'fallback-custom'] } },
+  })
+  a.registerDiscovery(discoveryA)
+  a.registerTrust({ name: 'allow-all', authorize: () => ({ kind: 'allow' }) })
+
+  const b = createMemoryRuntime()
+
+  let dialCount = 0
+  let abortActiveCarrier
+  let triggerFallbackPathChange
+
+  const failingPrimary = {
+    name: 'primary-fail',
+    type: 'primary-fail',
+    capabilities: { multiplex: true, dedicated: false },
+    canDial: (ep) => ep.transport === 'primary-fail',
+    start() {},
+    stop() {},
+    async dial() {
+      throw new DNError('CONNECTION_FAILED', 'primary failed intentionally')
+    },
+  }
+
+  const fallbackProvider = {
+    name: 'fallback-custom',
+    type: 'fallback-custom',
+    capabilities: { multiplex: true, dedicated: false },
+    canDial: (ep) => ep.transport === 'fallback-custom',
+    start() {},
+    stop() {},
+    async dial(_ep, ctx) {
+      dialCount += 1
+      let currentPath = { kind: 'direct', mechanism: 'webrtc', route: 'webrtc_direct', localCandidateType: 'host', remoteCandidateType: 'host' }
+      const listeners = new Set()
+      let resolveClosed
+      const closed = new Promise((r) => { resolveClosed = r })
+      triggerFallbackPathChange = (next) => {
+        currentPath = next
+        for (const l of listeners) l(next)
+      }
+      abortActiveCarrier = () => {
+        resolveClosed({ kind: 'aborted', error: { code: 'CONNECTION_LOST', message: 'carrier dropped' } })
+      }
+      return {
+        id: `fallback-${dialCount}`,
+        remoteIdentity: b.localIdentity,
+        binding: ctx.binding,
+        capabilities: { multiplex: true, dedicated: false },
+        get path() { return { ...currentPath } },
+        onPathChange(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        closed,
+        async openChannel() { return new Duplex({ read() {}, write(_c, _e, cb) { cb() } }) },
+        onChannel() { return () => {} },
+        async close() { resolveClosed({ kind: 'normal' }) },
+        abort(err) { resolveClosed({ kind: 'aborted', error: { code: err?.code ?? 'CONNECTION_LOST', message: err?.message ?? 'aborted' } }) },
+      }
+    },
+  }
+
+  const reg1 = a.registerTransport(failingPrimary)
+  const reg2 = a.registerTransport(fallbackProvider)
+  await Promise.all([a.start(), b.start(), reg1.ready, reg2.ready])
+
+  try {
+    a.addDevice({
+      id: b.localIdentity.id,
+      publicKey: b.localIdentity.publicKey,
+      endpoints: [
+        { transport: 'primary-fail', address: 'primary' },
+        { transport: 'fallback-custom', address: 'fallback' },
+      ],
+    })
+
+    const opened = []
+    const pathUpdates = []
+    a.subscribe((ev) => {
+      if (ev.type === 'connection-opened') opened.push(ev.connection)
+      if (ev.type === 'connection-path-updated') pathUpdates.push(ev.connection)
+    })
+
+    // 1. Initial connect fails over from primary-fail to fallback-custom
+    const first = await a.connect(b.localIdentity.id, { group: 'default', timeoutMs: 5_000 })
+    assert.equal(first.transport, 'fallback-custom')
+    assert.equal(dialCount, 1)
+
+    // 2. Drop the carrier -> reconnect option automatically restores shared connection
+    abortActiveCarrier()
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && opened.length < 2) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.equal(opened.length, 2, 'Shared connection must recover after carrier drop')
+    assert.equal(dialCount, 2)
+
+    // 3. Path change on recovered connection MUST emit connection-path-updated
+    triggerFallbackPathChange({
+      kind: 'relay',
+      mechanism: 'webrtc',
+      route: 'webrtc_turn',
+      localCandidateType: 'relay',
+      remoteCandidateType: 'host',
+      relayUrl: 'turn:recovered.example.com:3478',
+      rttMs: 28,
+    })
+    assert.equal(pathUpdates.length, 1)
+    assert.equal(pathUpdates[0].path?.route, 'webrtc_turn')
+    assert.equal(pathUpdates[0].path?.relayUrl, 'turn:recovered.example.com:3478')
+
+    // 4. Force disconnect MUST clear reconnect request and NOT auto-reconnect
+    await a.disconnect(b.localIdentity.id, { group: 'default', force: true, reason: 'remote_access_disabled' })
+    await new Promise((r) => setTimeout(r, 250))
+    assert.equal(dialCount, 2, 'Force disconnect must cancel reconnect timer and never redial')
+    assert.equal(a.getConnections(b.localIdentity.id).length, 0)
   } finally {
     await Promise.all([a.stop(), b.stop()])
   }

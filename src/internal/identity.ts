@@ -205,9 +205,9 @@ function validateProofInput(input: C.DNIdentityProofInput): {
         v !== null
         && typeof v !== 'string'
         && typeof v !== 'boolean'
-        && !(typeof v === 'number' && Number.isFinite(v))
+        && !(typeof v === 'number' && Number.isSafeInteger(v))
       ) {
-        throw new DNError('FRAME_INVALID', `Identity proof binding value for "${k}" must be string | number | boolean | null`)
+        throw new DNError('FRAME_INVALID', `Identity proof binding value for "${k}" must be string | safe integer | boolean | null`)
       }
       binding[k] = v
     }
