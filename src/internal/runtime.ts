@@ -160,7 +160,8 @@ export class DNRuntimeImpl implements C.DNRuntime {
     return () => { this.listeners.delete(listener) }
   }
   connect(id: C.DeviceId, options?: C.DNConnectOptions): Promise<C.DNConnectionInfo> { this.assertReady(); this.directory.expire(Date.now()); return this.connections.connect(id, options) }
-  disconnect(id: C.DeviceId): Promise<void> { this.assertReady(); return this.connections.disconnect(id) }
+  disconnect(id: C.DeviceId, options?: C.DNDisconnectOptions): Promise<void> { this.assertReady(); return this.connections.disconnect(id, options) }
+  signProof(input: C.DNIdentityProofInput): Promise<C.DNIdentityProof> { this.assertReady(); return this.identity.signProof(input) }
   revalidateTrust(id?: C.DeviceId): Promise<void> { this.assertReady(); return this.connections.revalidate(id) }
   addDevice(device: C.DNDeviceAdvertisement): void {
     this.assertReady()

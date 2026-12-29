@@ -17,15 +17,44 @@ export interface DNConnectionInfo {
   readonly trustExpiresAt?: number
   readonly path?: DNConnectionPathInfo
 }
+export type DNPathRoute = 'lan_tcp' | 'webrtc_direct' | 'webrtc_turn' | 'circuit_relay' | 'unknown'
 export interface DNConnectionPathInfo {
   readonly kind: 'direct' | 'relay' | 'unknown'
-  readonly mechanism?: string
+  readonly mechanism?: 'tcp' | 'webrtc' | 'circuit-relay' | string
+  readonly route?: DNPathRoute
+  readonly localCandidateType?: string
+  readonly remoteCandidateType?: string
+  readonly relayUrl?: string
+  readonly rttMs?: number
+}
+export type DNIdentityProofBindingValue = string | number | boolean | null
+export interface DNIdentityProofInput {
+  readonly purpose: string
+  readonly nonce: string
+  readonly expiresAt: number
+  readonly binding?: Readonly<Record<string, DNIdentityProofBindingValue>>
+}
+export interface DNIdentityProof {
+  readonly version: 1
+  readonly deviceId: DeviceId
+  readonly publicKey: string
+  readonly purpose: string
+  readonly nonce: string
+  readonly expiresAt: number
+  readonly binding: Readonly<Record<string, DNIdentityProofBindingValue>>
+  readonly signature: string
+}
+export interface DNDisconnectOptions {
+  readonly group?: string
+  readonly force?: boolean
+  readonly reason?: string
 }
 export type DNNetworkEvent =
   | { readonly type: 'device-updated'; readonly device: DNDevice }
   | { readonly type: 'device-removed'; readonly deviceId: DeviceId }
   | { readonly type: 'local-endpoints-updated'; readonly endpoints: readonly DNDeviceEndpoint[] }
   | { readonly type: 'connection-opened'; readonly connection: DNConnectionInfo }
+  | { readonly type: 'connection-path-updated'; readonly connection: DNConnectionInfo }
   | { readonly type: 'connection-closed'; readonly connection: DNConnectionInfo; readonly reason: CloseInfo }
   | { readonly type: 'channel-opened'; readonly channel: DNChannelInfo }
   | { readonly type: 'channel-closed'; readonly channel: DNChannelInfo; readonly reason: CloseInfo }
@@ -59,7 +88,8 @@ export interface DNRuntime extends DNDeviceNetwork {
   start(): Promise<void>
   stop(): Promise<void>
   connect(deviceId: DeviceId, options?: DNConnectOptions): Promise<DNConnectionInfo>
-  disconnect(deviceId: DeviceId): Promise<void>
+  disconnect(deviceId: DeviceId, options?: DNDisconnectOptions): Promise<void>
+  signProof(input: DNIdentityProofInput): Promise<DNIdentityProof>
   revalidateTrust(deviceId?: DeviceId): Promise<void>
   addDevice(device: DNDeviceAdvertisement): void
   removeDevice(deviceId: DeviceId): void

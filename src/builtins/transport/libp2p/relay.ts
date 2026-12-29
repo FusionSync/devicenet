@@ -54,7 +54,25 @@ export class DNRelayTransportProvider<T = unknown> implements C.DNTransportProvi
         if (!isAllowed(address)) throw new DNError('ENDPOINT_INVALID', 'Relay endpoint is not allowed')
         return multiaddr(String(address))
       },
-      connectionPath: { kind: 'relay', mechanism: 'circuit-relay' },
+      connectionPath: {
+        kind: 'relay',
+        mechanism: 'circuit-relay',
+        route: 'circuit_relay',
+        ...(allowed[0] ? { relayUrl: allowed[0].toString() } : {}),
+      },
+      resolveConnectionPath: (connection) => {
+        const remoteAddr = connection.remoteAddr?.toString() ?? ''
+        const marker = remoteAddr.indexOf('/p2p-circuit')
+        const relayUrl = marker > 0
+          ? remoteAddr.slice(0, marker)
+          : allowed[0]?.toString()
+        return {
+          kind: 'relay',
+          mechanism: 'circuit-relay',
+          route: 'circuit_relay',
+          ...(relayUrl ? { relayUrl } : {}),
+        }
+      },
     })
   }
 

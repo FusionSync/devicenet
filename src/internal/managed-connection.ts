@@ -152,8 +152,9 @@ export class DNManagedConnection {
   }
   abort(error?: Error): void {
     if (this._state === 'closed') return
+    const code = error instanceof DNError ? error.code : 'CONNECTION_LOST'
     this.carrier.abort(error)
-    this.finish({ kind: 'aborted', error: { code: 'CONNECTION_LOST', message: error?.message ?? 'Connection aborted' } })
+    this.finish({ kind: 'aborted', error: { code, message: error?.message ?? 'Connection aborted' } })
   }
   finish(reason: C.CloseInfo): void {
     if (this.closedSettled) return

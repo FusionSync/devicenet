@@ -109,6 +109,32 @@ export class DNIdentityService {
     if (!this.keyHolder) throw new DNError('NOT_READY', 'DNIdentityService is not initialized')
     return this.keyHolder
   }
+  /**
+   * Signs a domain-separated identity proof without exposing private key material.
+   * Strictly rejects signaling reserved words to prevent cross-protocol replay.
+   */
+  async signProof(input: C.DNIdentityProofInput): Promise<C.DNIdentityProof> {
+    const identity = this.getIdentity()
+    const key = this.privateKey
+    if (!key) throw new DNError('NETWORK_STOPPED', 'DNIdentityService is disposed')
+    const validated = validateProofInput(input)
+    const publicKey = Buffer.from(identity.publicKey).toString('base64url')
+    const unsigned = {
+      version: 1 as const,
+      deviceId: identity.id,
+      publicKey,
+      purpose: validated.purpose,
+      nonce: validated.nonce,
+      expiresAt: validated.expiresAt,
+      binding: validated.binding,
+    }
+    const payload = `${PROOF_DOMAIN_PREFIX}${canonicalProofJson(unsigned)}`
+    const signatureBytes = Uint8Array.from(sign(null, Buffer.from(payload, 'utf8'), key))
+    return {
+      ...unsigned,
+      signature: Buffer.from(signatureBytes).toString('base64url'),
+    }
+  }
   /** Validates the canonical public key and its binding to the device id; transport-specific ids are never accepted. */
   validateIdentity(identity: C.DNDeviceIdentity): C.DNDeviceIdentity {
     if (!identity || !isCanonicalPublicKey(identity.publicKey)) {
@@ -142,4 +168,66 @@ export class DNIdentityService {
     this.privateKey = undefined
     this.disposed = true
   }
+}
+
+const PROOF_DOMAIN_PREFIX = 'dsh-device-network-proof-v1\n'
+const PROOF_PURPOSE_PATTERN = /^[a-z0-9_.:-]{1,64}$/
+const PROOF_RESERVED_PURPOSES = new Set(['offer', 'answer', 'cancel', 'signal'])
+
+function validateProofInput(input: C.DNIdentityProofInput): {
+  purpose: string
+  nonce: string
+  expiresAt: number
+  binding: Readonly<Record<string, C.DNIdentityProofBindingValue>>
+} {
+  if (!input || typeof input !== 'object') {
+    throw new DNError('FRAME_INVALID', 'Identity proof input must be an object')
+  }
+  if (typeof input.purpose !== 'string' || !PROOF_PURPOSE_PATTERN.test(input.purpose)) {
+    throw new DNError('FRAME_INVALID', 'Identity proof purpose must match /^[a-z0-9_.:-]{1,64}$/')
+  }
+  if (PROOF_RESERVED_PURPOSES.has(input.purpose)) {
+    throw new DNError('FRAME_INVALID', `Identity proof purpose "${input.purpose}" is reserved for signaling`)
+  }
+  if (typeof input.nonce !== 'string' || input.nonce.length === 0 || input.nonce.length > 256) {
+    throw new DNError('FRAME_INVALID', 'Identity proof nonce must be a non-empty string (1..256 chars)')
+  }
+  if (typeof input.expiresAt !== 'number' || !Number.isSafeInteger(input.expiresAt) || input.expiresAt <= 0) {
+    throw new DNError('FRAME_INVALID', 'Identity proof expiresAt must be a positive safe integer')
+  }
+  const binding: Record<string, C.DNIdentityProofBindingValue> = {}
+  if (input.binding !== undefined) {
+    if (input.binding === null || typeof input.binding !== 'object' || Array.isArray(input.binding)) {
+      throw new DNError('FRAME_INVALID', 'Identity proof binding must be a plain key-value object')
+    }
+    for (const [k, v] of Object.entries(input.binding)) {
+      if (
+        v !== null
+        && typeof v !== 'string'
+        && typeof v !== 'boolean'
+        && !(typeof v === 'number' && Number.isFinite(v))
+      ) {
+        throw new DNError('FRAME_INVALID', `Identity proof binding value for "${k}" must be string | number | boolean | null`)
+      }
+      binding[k] = v
+    }
+  }
+  return { purpose: input.purpose, nonce: input.nonce, expiresAt: input.expiresAt, binding }
+}
+
+function canonicalProofJson(value: object): string {
+  const entries = Object.entries(value)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, item]) => `${JSON.stringify(key)}:${canonicalProofValue(item)}`)
+  return `{${entries.join(',')}}`
+}
+
+function canonicalProofValue(value: unknown): string {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalProofValue).join(',')}]`
+  }
+  return canonicalProofJson(value as object)
 }

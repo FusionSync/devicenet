@@ -54,6 +54,8 @@ export interface DNTransportConnection {
   readonly capabilities: DNTransportCapabilities
   /** Provider-reported path diagnostics. Unknown is used when the underlying stack does not expose a selected path. */
   readonly path?: DNConnectionPathInfo
+  /** Optional listener for runtime path updates (e.g. ICE candidate selection / failover). */
+  onPathChange?(listener: (path: DNConnectionPathInfo) => void): Dispose
   /** Settles exactly once, including termination before Core attaches listeners. Never rejects. */
   readonly closed: Promise<CloseInfo>
   /** Only succeeds after remote Protocol admission, with a new exclusively owned Duplex.

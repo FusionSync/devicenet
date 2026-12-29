@@ -21,6 +21,7 @@ export interface DNWebRTCTransportProviderOptions {
   readonly type: C.TransportType
   readonly signaling: DNSignalingExchange
   readonly iceServers?: RTCPeerConnectionConfig['iceServers']
+  readonly iceTransportPolicy?: 'all' | 'relay'
   readonly iceInterfaceAddresses?: RTCPeerConnectionConfig['iceInterfaceAddresses']
   readonly dialTimeoutMs?: number
   readonly maxBufferedBytes?: number
@@ -40,6 +41,8 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
   readonly type: C.TransportType
   readonly capabilities: C.DNTransportCapabilities = { multiplex: true, dedicated: true }
   private readonly options: DNWebRTCTransportProviderOptions
+  private iceServers: NonNullable<RTCPeerConnectionConfig['iceServers']>
+  private iceTransportPolicy: 'all' | 'relay' | undefined
   context: C.DNTransportContext | undefined
   private disposeSignaling: C.Dispose | undefined
   private readonly connections = new Set<DNWebRTCConnection>()
@@ -49,8 +52,28 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
 
   constructor(options: DNWebRTCTransportProviderOptions) {
     this.options = options
+    this.iceServers = options.iceServers ? [...options.iceServers] : []
+    this.iceTransportPolicy = options.iceTransportPolicy
     this.name = options.name
     this.type = options.type
+  }
+
+  /**
+   * Hot-updates ICE servers (e.g. rotated TURN HMAC credentials) and optional iceTransportPolicy
+   * for subsequent peer connections without tearing down or re-registering this transport.
+   */
+  setIceServers(
+    iceServers: RTCPeerConnectionConfig['iceServers'],
+    iceTransportPolicy?: 'all' | 'relay',
+  ): void {
+    this.iceServers = iceServers ? [...iceServers] : []
+    if (iceTransportPolicy !== undefined) {
+      this.iceTransportPolicy = iceTransportPolicy
+    }
+  }
+
+  getIceServers(): NonNullable<RTCPeerConnectionConfig['iceServers']> {
+    return this.iceServers
   }
 
   canDial(endpoint: C.DNDeviceEndpoint): boolean {
@@ -138,7 +161,15 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
       this.inboundPending.delete(negotiationId)
     }
   }
-  private createPeerConnection(): RTCPeerConnection { return new RTCPeerConnection({ iceServers: this.options.iceServers ?? [], iceUseDefaultStunServer: false, iceUseIpv6: false, ...(this.options.iceInterfaceAddresses === undefined ? {} : { iceInterfaceAddresses: this.options.iceInterfaceAddresses }) }) }
+  private createPeerConnection(): RTCPeerConnection {
+    return new RTCPeerConnection({
+      iceServers: this.iceServers,
+      iceUseDefaultStunServer: false,
+      iceUseIpv6: false,
+      ...(this.iceTransportPolicy === undefined ? {} : { iceTransportPolicy: this.iceTransportPolicy }),
+      ...(this.options.iceInterfaceAddresses === undefined ? {} : { iceInterfaceAddresses: this.options.iceInterfaceAddresses }),
+    })
+  }
 
   private async handleSignal(message: DNSignalingMessage): Promise<void> {
     log.debug('signal.receive type=%s negotiation=%j', message.type, message.negotiationId)
@@ -203,12 +234,13 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
 class DNWebRTCConnection implements C.DNTransportConnection {
   readonly id = `webrtc-${randomUUID()}`
   readonly capabilities = { multiplex: true, dedicated: true } as const
-  readonly path: C.DNConnectionPathInfo = { kind: 'unknown' }
   readonly closed: Promise<C.CloseInfo>
   readonly pc: RTCPeerConnection
   binding: C.DNConnectionBinding
   remoteId: C.DeviceId | undefined
   remoteIdentity!: C.DNDeviceIdentity
+  private currentPath: C.DNConnectionPathInfo = { kind: 'unknown', mechanism: 'webrtc', route: 'unknown' }
+  private readonly pathListeners = new Set<(path: C.DNConnectionPathInfo) => void>()
   private readonly provider: DNWebRTCTransportProvider
   private readonly localIdentity: C.DNDeviceIdentity
   private readonly localKey: C.DNIdentityKeyHolder
@@ -244,7 +276,88 @@ class DNWebRTCConnection implements C.DNTransportConnection {
     this.authenticated = new Promise((resolve, reject) => { this.resolveAuthenticated = resolve; this.rejectAuthenticated = reject })
     this.authenticated.catch(() => {})
     if (channel) this.bindControlChannel(channel, true)
-    pc.connectionStateChange.subscribe((state) => { log.info('peerConnection.state id=%s state=%s', this.id, state); if (state === 'failed' || state === 'disconnected') this.abort(new DNError('CONNECTION_LOST', 'WebRTC connection lost')) })
+    pc.iceConnectionStateChange.subscribe(() => {
+      this.refreshPath(true)
+    })
+    pc.connectionStateChange.subscribe((state) => {
+      log.info('peerConnection.state id=%s state=%s', this.id, state)
+      if (state === 'connected') this.refreshPath(true)
+      if (state === 'failed' || state === 'disconnected') this.abort(new DNError('CONNECTION_LOST', 'WebRTC connection lost'))
+    })
+  }
+
+  get path(): C.DNConnectionPathInfo {
+    this.refreshPath(false)
+    return { ...this.currentPath }
+  }
+
+  onPathChange(listener: (path: C.DNConnectionPathInfo) => void): C.Dispose {
+    this.pathListeners.add(listener)
+    return () => { this.pathListeners.delete(listener) }
+  }
+
+  private resolveSelectedPath(): C.DNConnectionPathInfo {
+    const iceTransport =
+      this.pc.sctpTransport?.dtlsTransport?.iceTransport
+      ?? this.pc.dtlsTransports[0]?.iceTransport
+      ?? this.pc.iceTransports[0]
+    if (!iceTransport) {
+      return { kind: 'unknown', mechanism: 'webrtc', route: 'unknown' }
+    }
+    const selected = iceTransport.getSelectedCandidatePair()
+    const nominated = iceTransport.connection?.nominated
+    const localType = selected?.local?.type ?? nominated?.localCandidate?.type
+    const remoteType = selected?.remote?.type ?? nominated?.remoteCandidate?.type
+    if (!localType || !remoteType) {
+      return { kind: 'unknown', mechanism: 'webrtc', route: 'unknown' }
+    }
+    const rttSeconds = nominated?.rtt
+    const rttMs = typeof rttSeconds === 'number' && Number.isFinite(rttSeconds) && rttSeconds >= 0
+      ? Math.round(rttSeconds * 1000)
+      : undefined
+    const isRelay = localType === 'relay' || remoteType === 'relay'
+    if (isRelay) {
+      const relayUrl = localType === 'relay'
+        ? resolveTurnRelayUrl(
+          iceTransport.connection?.turnServers,
+          this.provider.getIceServers(),
+        )
+        : undefined
+      return {
+        kind: 'relay',
+        mechanism: 'webrtc',
+        route: 'webrtc_turn',
+        localCandidateType: localType,
+        remoteCandidateType: remoteType,
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(rttMs !== undefined ? { rttMs } : {}),
+      }
+    }
+    return {
+      kind: 'direct',
+      mechanism: 'webrtc',
+      route: 'webrtc_direct',
+      localCandidateType: localType,
+      remoteCandidateType: remoteType,
+      ...(rttMs !== undefined ? { rttMs } : {}),
+    }
+  }
+
+  private refreshPath(notify: boolean): void {
+    const next = this.resolveSelectedPath()
+    const prev = this.currentPath
+    const routeChanged =
+      prev.kind !== next.kind
+      || prev.route !== next.route
+      || prev.localCandidateType !== next.localCandidateType
+      || prev.remoteCandidateType !== next.remoteCandidateType
+      || prev.relayUrl !== next.relayUrl
+    this.currentPath = next
+    if (notify && routeChanged && this.authenticatedState && !this.closing) {
+      for (const listener of [...this.pathListeners]) {
+        try { listener({ ...next }) } catch { /* observer error isolated */ }
+      }
+    }
   }
 
   attachChannel(channel: RTCDataChannel): void {
@@ -356,9 +469,10 @@ class DNWebRTCConnection implements C.DNTransportConnection {
       if (control.kind === 'confirm') return await this.handleConfirm(control)
       if (control.kind === 'accepted') {
         if (!this.initiator || !this.remoteIdentity || this.authenticatedState) throw new DNError('FRAME_INVALID', 'Unexpected WebRTC accepted message')
+        this.refreshPath(false)
         this.authenticatedState = true
-        log.info('handshake.accepted id=%s', this.id)
-      this.resolveAuthenticated()
+        log.info('handshake.accepted id=%s route=%s', this.id, this.currentPath.route ?? 'unknown')
+        this.resolveAuthenticated()
         return
       }
       if (control.kind === 'rejected') throw new DNError(control.code, control.message)
@@ -434,10 +548,11 @@ class DNWebRTCConnection implements C.DNTransportConnection {
     const context = this.provider.context
     if (!context) throw new DNError('PROVIDER_UNAVAILABLE', 'WebRTC provider is not started')
     try {
+      this.refreshPath(false)
       await context.accept(this)
       this.provider.completeInbound(this)
       this.authenticatedState = true
-      log.info('handshake.accepted id=%s', this.id)
+      log.info('handshake.accepted id=%s route=%s', this.id, this.currentPath.route ?? 'unknown')
       this.resolveAuthenticated()
       this.sendControlFrame({ kind: 'accepted' })
     } catch (error) {
@@ -481,6 +596,7 @@ class DNWebRTCConnection implements C.DNTransportConnection {
       if (state.channel.readyState !== 'closed') state.channel.close()
     }
     this.businessChannels.clear()
+    this.pathListeners.clear()
     this.provider.remove(this)
     this.resolveClosed(reason)
   }
@@ -562,6 +678,36 @@ function verifySignature(encoded: string, text: string, encodedSignature: string
 function toBase64(value: Uint8Array): string { return Buffer.from(value).toString('base64url') }
 function fromBase64(value: string): Uint8Array { return Uint8Array.from(Buffer.from(value, 'base64url')) }
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> { if (!signal) return promise; if (signal.aborted) return Promise.reject(new DNError('CANCELLED', 'WebRTC operation was cancelled')); return new Promise<T>((resolve, reject) => { const abort = () => { cleanup(); reject(new DNError('CANCELLED', 'WebRTC operation was cancelled')) }; const cleanup = () => signal.removeEventListener('abort', abort); signal.addEventListener('abort', abort, { once: true }); promise.then((value) => { cleanup(); resolve(value) }, (error) => { cleanup(); reject(error) }) }) }
+function resolveTurnRelayUrl(
+  turnServers: ReadonlyArray<{ readonly address?: readonly [string, number]; readonly urls?: readonly string[] }> | undefined,
+  iceServers: NonNullable<RTCPeerConnectionConfig['iceServers']>,
+): string | undefined {
+  const configuredTurnUrls: string[] = []
+  for (const server of iceServers) {
+    const raw = server.urls
+    const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : []
+    for (const url of list) {
+      if (/^turns?:/i.test(url)) configuredTurnUrls.push(url)
+    }
+  }
+  if (turnServers && turnServers.length > 0) {
+    for (const turn of turnServers) {
+      if (turn.urls && turn.urls.length > 0) {
+        const matched = turn.urls.find((u) => /^turns?:/i.test(u))
+        if (matched) return matched
+      }
+      if (turn.address) {
+        const [host, port] = turn.address
+        const byHostPort = configuredTurnUrls.find(
+          (u) => u.includes(`${host}:${port}`) || u.includes(host),
+        )
+        if (byHostPort) return byHostPort
+      }
+    }
+  }
+  return configuredTurnUrls[0]
+}
+
 function raceAbortTimeout<T>(promise: Promise<T>, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
   if (timeoutMs === undefined) return raceAbort(promise, signal)
   const controller = new AbortController()

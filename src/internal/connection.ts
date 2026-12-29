@@ -69,14 +69,30 @@ export class DNConnectionManager {
     }
   }
 
-  async disconnect(id: C.DeviceId): Promise<void> {
+  async disconnect(id: C.DeviceId, options?: C.DNDisconnectOptions): Promise<void> {
+    const group = options?.group
+    const force = options?.force === true
+    const reason = options?.reason ?? (force ? 'Connection forcibly disconnected' : 'Connection was disconnected')
     for (const [key, pending] of this.pendingDials) {
-      if (key.startsWith(`${id}|`)) pending.controller.abort()
+      if (!key.startsWith(`${id}|`)) continue
+      if (group !== undefined && !key.startsWith(`${id}|${group}|`)) continue
+      pending.controller.abort()
     }
     for (const connection of [...this.pendingManagedConnections]) {
-      if (connection.peer.id === id) connection.abort(new DNError('CANCELLED', 'Connection was disconnected'))
+      if (connection.peer.id !== id) continue
+      if (group !== undefined && connection.binding.group !== group) continue
+      connection.abort(new DNError(force ? 'TRUST_EXPIRED' : 'CANCELLED', reason))
     }
-    await Promise.all([...this.connections.values()].filter((connection) => connection.peer.id === id).map((connection) => connection.close()))
+    const matching = [...this.connections.values()].filter(
+      (connection) => connection.peer.id === id && (group === undefined || connection.binding.group === group),
+    )
+    if (force) {
+      for (const connection of matching) {
+        connection.abort(new DNError('TRUST_EXPIRED', reason))
+      }
+      return
+    }
+    await Promise.all(matching.map((connection) => connection.close()))
   }
 
   async closeProviderConnections(ref: ProviderRef): Promise<void> {
@@ -387,8 +403,14 @@ export class DNConnectionManager {
     const connection = new DNManagedConnection(`${entry.ref.name}:${Date.now()}:${Math.random().toString(36).slice(2)}`, entry, carrier, direction, this.options.limits, () => this.reserveChannelBudget())
     this.pendingManagedConnections.add(connection)
     const removeHandler = carrier.onChannel((request) => this.openInbound(connection, request))
+    const removePathListener = carrier.onPathChange?.(() => {
+      if (connection.state === 'connected') {
+        this.options.emit({ type: 'connection-path-updated', connection: connection.snapshot() })
+      }
+    })
     void connection.closed.then((reason) => {
       removeHandler()
+      removePathListener?.()
       this.onConnectionClosed(connection, reason)
     })
     try {

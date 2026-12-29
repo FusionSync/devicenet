@@ -38,6 +38,7 @@ export interface DNTcpProviderOptions {
   readonly endpointToMultiaddr?: (address: unknown) => ReturnType<typeof multiaddr>
   readonly allowEndpoint?: (address: unknown) => boolean
   readonly connectionPath?: C.DNConnectionPathInfo
+  readonly resolveConnectionPath?: (connection: Connection) => C.DNConnectionPathInfo
 }
 
 const HANDSHAKE_PROTOCOL = '/dsh-device-network/tcp-handshake/1.0.0'
@@ -232,7 +233,10 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
   }
 
   private wrap(connection: Connection, identity: C.DNDeviceIdentity, binding: C.DNConnectionBinding): DNTcpConnection {
-    const wrapped = new DNTcpConnection(connection, identity, binding, this.capabilities, this.options.connectionPath ?? { kind: 'direct', mechanism: 'tcp' })
+    const path = this.options.resolveConnectionPath?.(connection)
+      ?? this.options.connectionPath
+      ?? { kind: 'direct', mechanism: 'tcp', route: 'lan_tcp' }
+    const wrapped = new DNTcpConnection(connection, identity, binding, this.capabilities, path)
     this.connections.set(wrapped.id, wrapped)
     void wrapped.closed.then(() => this.connections.delete(wrapped.id))
     return wrapped
