@@ -53,6 +53,6 @@ npm --prefix website run serve
 
 ## GitHub Pages
 
-文档站地址为 `https://gao-xiangyang.github.io/devicenet/`。`.github/workflows/docs.yml` 会在 PR 上构建校验，并在 main 更新后构建和部署 Pages。部署后应检查首页、导航、代码块、Mermaid、SVG 和 API Reference。
+文档站地址为 `https://fusionsync.github.io/devicenet/`。`.github/workflows/docs.yml` 会在 PR 上构建校验，并在 main 更新后构建和部署 Pages。部署后应检查首页、导航、代码块、Mermaid、SVG 和 API Reference。
 
 Explorer 是本地 Node.js 应用，不能部署到 GitHub Pages；Pages 只托管静态文档。

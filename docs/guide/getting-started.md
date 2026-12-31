@@ -11,7 +11,7 @@
 当前 alpha 版本从源码运行：
 
 ```bash
-git clone https://github.com/gao-xiangyang/devicenet.git
+git clone https://github.com/FusionSync/devicenet.git
 cd devicenet
 npm ci
 npm run build
@@ -37,7 +37,7 @@ node .examples-dist/examples/device-network-explorer/index.js --state=./data/dev
 
 打开终端打印的两个本地地址。A 页面复制本机连接信息，在 B 页面添加；B 页面也执行一次，确保双方都持有对方的设备描述。然后在两端分别核对 DeviceId 并确认信任。进入消息页打开通道，即可双向发送数据。
 
-这两个进程都运行在同一台电脑，所以示例使用 loopback 地址。跨机器时应发布实际可达的 LAN 地址，具体见 [Explorer 使用指南](https://github.com/gao-xiangyang/devicenet/blob/main/examples/device-network-explorer/README.md)。
+这两个进程都运行在同一台电脑，所以示例使用 loopback 地址。跨机器时应发布实际可达的 LAN 地址，具体见 [Explorer 使用指南](https://github.com/FusionSync/devicenet/blob/main/examples/device-network-explorer/README.md)。
 
 ## 3. 理解最小应用 API
 
@@ -85,7 +85,7 @@ try {
 6. 交换设备描述并建立本地信任。
 7. 注册业务协议并打开 Channel。
 
-设备装配的完整字段见[创建设备](basics/devices.md)。希望从代码而不是 Explorer 开始时，可直接阅读 [examples/device-network-explorer/runtime.ts](https://github.com/gao-xiangyang/devicenet/blob/main/examples/device-network-explorer/runtime.ts)，它展示了实际的宿主组合方式。
+设备装配的完整字段见[创建设备](basics/devices.md)。希望从代码而不是 Explorer 开始时，可直接阅读 [examples/device-network-explorer/runtime.ts](https://github.com/FusionSync/devicenet/blob/main/examples/device-network-explorer/runtime.ts)，它展示了实际的宿主组合方式。
 
 ## 5. 接下来阅读
 

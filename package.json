@@ -6,7 +6,7 @@
   "author": "gao-xiangyang",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/gao-xiangyang/devicenet.git"
+    "url": "git+https://github.com/FusionSync/devicenet.git"
   },
   "engines": {
     "node": ">=22.18.0"
@@ -70,9 +70,9 @@
     "LICENSE",
     "CHANGELOG.md"
   ],
-  "homepage": "https://github.com/gao-xiangyang/devicenet#readme",
+  "homepage": "https://github.com/FusionSync/devicenet#readme",
   "bugs": {
-    "url": "https://github.com/gao-xiangyang/devicenet/issues"
+    "url": "https://github.com/FusionSync/devicenet/issues"
   },
   "publishConfig": {
     "access": "public",

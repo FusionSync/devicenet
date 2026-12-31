@@ -26,7 +26,7 @@ export default function Home() {
               <div className={styles.actions}>
                 <Link className="button button--primary button--lg" to="/docs/overview/introduction">了解 DeviceNet</Link>
                 <Link className="button button--outline button--secondary button--lg" to="/docs/guide/getting-started">快速开始</Link>
-                <Link className={styles.githubLink} href="https://github.com/gao-xiangyang/devicenet">GitHub ↗</Link>
+                <Link className={styles.githubLink} href="https://github.com/FusionSync/devicenet">GitHub ↗</Link>
               </div>
               <p className={styles.note}>MIT · 0.1.0-alpha.1 开发预览 · 当前从源码使用</p>
             </div>

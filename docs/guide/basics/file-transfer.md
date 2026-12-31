@@ -2,7 +2,7 @@
 
 文件传输是应用协议，不是一个特殊的 Transport。发送端和接收端通过约定的 Protocol 打开 Channel，以有界内存分块传输文件内容。
 
-仓库中的 [Explorer 文件协议](https://github.com/gao-xiangyang/devicenet/blob/main/examples/device-network-explorer/protocols/file.ts)展示了文件头、大小限制、流式写入和 SHA-256 计算；[Explorer Runtime](https://github.com/gao-xiangyang/devicenet/blob/main/examples/device-network-explorer/runtime.ts)展示了如何注册文件处理器。
+仓库中的 [Explorer 文件协议](https://github.com/FusionSync/devicenet/blob/main/examples/device-network-explorer/protocols/file.ts)展示了文件头、大小限制、流式写入和 SHA-256 计算；[Explorer Runtime](https://github.com/FusionSync/devicenet/blob/main/examples/device-network-explorer/runtime.ts)展示了如何注册文件处理器。
 
 ## 1. 设计一个文件协议
 

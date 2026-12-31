@@ -10,7 +10,7 @@
   <img alt="Development preview" src="https://img.shields.io/badge/status-0.1.0--alpha.1-lightgrey.svg">
 </p>
 <p align="center">
-  <a href="https://gao-xiangyang.github.io/devicenet/">Documentation</a> ·
+  <a href="https://fusionsync.github.io/devicenet/">Documentation</a> ·
   <a href="docs/overview/introduction.md">Overview</a> ·
   <a href="docs/guide/getting-started.md">Getting started</a> ·
   <a href="docs/overview/architecture.md">Architecture</a> ·
@@ -115,7 +115,7 @@ A Channel is a byte stream: one `write` does not correspond to one `read`. Use t
 The repository includes a browser-based Explorer and a local test Hub. They are reference applications built on the public Runtime API.
 
 ```bash
-git clone https://github.com/gao-xiangyang/devicenet.git
+git clone https://github.com/FusionSync/devicenet.git
 cd devicenet
 npm ci
 
@@ -141,7 +141,7 @@ See the [Explorer guide](examples/device-network-explorer/README.md) for the com
 Requirements: Node.js **22.18.0 or later**.
 
 ```bash
-git clone https://github.com/gao-xiangyang/devicenet.git
+git clone https://github.com/FusionSync/devicenet.git
 cd devicenet
 npm ci
 npm run build
@@ -165,7 +165,7 @@ The repository is currently at **0.1.0-alpha.1**. Use the source repository and 
 | Configure transports and connection reuse | [Transports](docs/guide/advanced/transports.md) · [Routing](docs/guide/advanced/routing.md) |
 | Integrate my own platform or network | [Extension guide](docs/guide/extending/index.md) |
 
-The hosted documentation is available at [gao-xiangyang.github.io/devicenet](https://gao-xiangyang.github.io/devicenet/). The Markdown guides in this repository remain the canonical source.
+The hosted documentation is available at [fusionsync.github.io/devicenet](https://fusionsync.github.io/devicenet/). The Markdown guides in this repository remain the canonical source.
 
 ## What DeviceNet is—and is not
 
@@ -176,4 +176,4 @@ The hosted documentation is available at [gao-xiangyang.github.io/devicenet](htt
 
 ## License
 
-[MIT](LICENSE) · [Issues](https://github.com/gao-xiangyang/devicenet/issues) · [Security policy](SECURITY.md)
+[MIT](LICENSE) · [Issues](https://github.com/FusionSync/devicenet/issues) · [Security policy](SECURITY.md)

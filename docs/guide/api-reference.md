@@ -12,10 +12,10 @@
 
 源码链接：
 
-- [Core 入口](https://github.com/gao-xiangyang/devicenet/blob/main/src/index.ts)
-- [Built-in 入口](https://github.com/gao-xiangyang/devicenet/blob/main/src/builtins/index.ts)
-- [Utilities 入口](https://github.com/gao-xiangyang/devicenet/blob/main/src/utilities/index.ts)
-- [Public contracts](https://github.com/gao-xiangyang/devicenet/tree/main/src/contracts)
+- [Core 入口](https://github.com/FusionSync/devicenet/blob/main/src/index.ts)
+- [Built-in 入口](https://github.com/FusionSync/devicenet/blob/main/src/builtins/index.ts)
+- [Utilities 入口](https://github.com/FusionSync/devicenet/blob/main/src/utilities/index.ts)
+- [Public contracts](https://github.com/FusionSync/devicenet/tree/main/src/contracts)
 
 ## 主要 API 分组
 

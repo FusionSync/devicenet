@@ -7,7 +7,7 @@ DeviceNet 采用 MIT 协议。使用、扩展 SDK 不需要参与维护 Core；�
 Node.js >= 22.18.0（以 package.json engines 为准），npm、Git、TypeScript。当前独立仓库使用 ESM/NodeNext。
 
 ```bash
-git clone https://github.com/gao-xiangyang/devicenet.git
+git clone https://github.com/FusionSync/devicenet.git
 cd devicenet
 npm ci
 npm run typecheck

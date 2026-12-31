@@ -19,7 +19,7 @@ DeviceNet 是应用层设备通信 SDK，而非远程桌面协议、VPN 或 RPC 
 - 连接级认证可在同一有效安全上下文内复用；每条业务通道仍需准入；Trust 不等于业务权限。
 - Hub、SignalingExchange、STUN/TURN、Relay 服务的职责不同，不将信令服务变成业务数据中继。
 
-基线来源：[内部架构](../architecture.md)、[Channel 模型](../../overview/channel-model.md)、[Transport 契约](https://github.com/gao-xiangyang/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/contracts/transport.ts)。
+基线来源：[内部架构](../architecture.md)、[Channel 模型](../../overview/channel-model.md)、[Transport 契约](https://github.com/FusionSync/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/contracts/transport.ts)。
 
 ### 当前与远期分开
 
@@ -291,11 +291,11 @@ flowchart LR
 
 | 源码线索 | 值得验证的问题 |
 | --- | --- |
-| [WebRTC transport](https://github.com/gao-xiangyang/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/builtins/transport/webrtc/transport.ts) | 控制帧严格状态与字段校验；重复 OPEN/握手；每通道取消域；Duplex 销毁与 DataChannel 资源清理；异常终止原因；暂时 disconnected；协商消息上限及慢消费者 |
-| [TCP / libp2p transport](https://github.com/gao-xiangyang/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/builtins/transport/libp2p/tcp.ts) | 握手及准入帧边界；错误帧发送后关闭时序；原生流控、半关闭和 reset 映射 |
-| [Connection manager](https://github.com/gao-xiangyang/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/internal/connection.ts) | 健康连接选择、并发拨号合并、最后一个通道槽位竞争、迟到结果、deadline 与取消传播 |
-| [Managed connection](https://github.com/gao-xiangyang/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/internal/managed-connection.ts) | 取消监听清理、连接关闭与子通道资源释放 |
-| [WebRTC multiplex test](https://github.com/gao-xiangyang/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/tests/webrtc-multiplex.test.mjs) | 并发收发、长期打开的 handler、慢消费者、拒绝与异常注入、不同方向独立验证 |
+| [WebRTC transport](https://github.com/FusionSync/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/builtins/transport/webrtc/transport.ts) | 控制帧严格状态与字段校验；重复 OPEN/握手；每通道取消域；Duplex 销毁与 DataChannel 资源清理；异常终止原因；暂时 disconnected；协商消息上限及慢消费者 |
+| [TCP / libp2p transport](https://github.com/FusionSync/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/builtins/transport/libp2p/tcp.ts) | 握手及准入帧边界；错误帧发送后关闭时序；原生流控、半关闭和 reset 映射 |
+| [Connection manager](https://github.com/FusionSync/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/internal/connection.ts) | 健康连接选择、并发拨号合并、最后一个通道槽位竞争、迟到结果、deadline 与取消传播 |
+| [Managed connection](https://github.com/FusionSync/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/src/internal/managed-connection.ts) | 取消监听清理、连接关闭与子通道资源释放 |
+| [WebRTC multiplex test](https://github.com/FusionSync/devicenet/blob/cceb19d7cfb58b1d9042c5a11ce555512da43491/tests/webrtc-multiplex.test.mjs) | 并发收发、长期打开的 handler、慢消费者、拒绝与异常注入、不同方向独立验证 |
 
 上表仅保存审查入口和假设。若真实业务或安全测试复现身份绕过、数据错误、资源泄漏或连接故障，应按普通缺陷及时修复；本文件的延期状态不意味着推迟安全和正确性修复。
 

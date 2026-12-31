@@ -10,7 +10,7 @@
   <img alt="Development preview" src="https://img.shields.io/badge/status-0.1.0--alpha.1-lightgrey.svg">
 </p>
 <p align="center">
-  <a href="https://gao-xiangyang.github.io/devicenet/">文档站</a> ·
+  <a href="https://fusionsync.github.io/devicenet/">文档站</a> ·
   <a href="docs/overview/introduction.md">项目介绍</a> ·
   <a href="docs/guide/getting-started.md">快速开始</a> ·
   <a href="docs/overview/architecture.md">架构设计</a> ·
@@ -115,7 +115,7 @@ Channel 是字节流，一次 write 不对应一次 read。需要消息边界时
 仓库提供浏览器版 Explorer 和本地测试 Hub，作为基于公开 Runtime API 构建的参考应用。
 
 ```bash
-git clone https://github.com/gao-xiangyang/devicenet.git
+git clone https://github.com/FusionSync/devicenet.git
 cd devicenet
 npm ci
 
@@ -141,7 +141,7 @@ node .examples-dist/examples/device-network-explorer/index.js --state=./data/dev
 环境要求：Node.js **22.18.0 或更高版本**。
 
 ```bash
-git clone https://github.com/gao-xiangyang/devicenet.git
+git clone https://github.com/FusionSync/devicenet.git
 cd devicenet
 npm ci
 npm run build
@@ -165,7 +165,7 @@ npm test
 | 配置 Transport 和连接复用 | [传输方式](docs/guide/advanced/transports.md) · [连接策略](docs/guide/advanced/routing.md) |
 | 接入自己的平台或网络 | [扩展开发](docs/guide/extending/index.md) |
 
-文档站：[gao-xiangyang.github.io/devicenet](https://gao-xiangyang.github.io/devicenet/)。仓库中的 Markdown 是文档内容的维护来源。
+文档站：[fusionsync.github.io/devicenet](https://fusionsync.github.io/devicenet/)。仓库中的 Markdown 是文档内容的维护来源。
 
 ## DeviceNet 的边界
 
@@ -176,4 +176,4 @@ npm test
 
 ## License
 
-[MIT](LICENSE) · [问题反馈](https://github.com/gao-xiangyang/devicenet/issues) · [安全政策](SECURITY.md)
+[MIT](LICENSE) · [问题反馈](https://github.com/FusionSync/devicenet/issues) · [安全政策](SECURITY.md)
