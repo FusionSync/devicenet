@@ -19,7 +19,7 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-> Part of the Fusion open-source matrix (L1 endpoint connectivity SDK). See [`WORLD.md`](../fusion/WORLD.md) (GitHub: [`https://github.com/FusionSync/fusion/blob/main/WORLD.md`](https://github.com/FusionSync/fusion/blob/main/WORLD.md)) for the overall architecture, glossary, and design iron laws.
+> Part of the Fusion open-source matrix (L1 endpoint connectivity SDK). See [`WORLD.md`](https://github.com/FusionSync/fusion/blob/main/WORLD.md) for the overall architecture, glossary, and design iron laws.
 
 DeviceNet gives applications a consistent way to discover, authorize and communicate with other devices. Address a peer by its cryptographic device identity, open a named application protocol, and exchange data through a bidirectional Channel—without coupling business code to a specific network stack or account platform.
 

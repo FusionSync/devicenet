@@ -15,7 +15,7 @@ permissions:
 jobs:
   package:
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner)
-    runs-on: self-ubuntu-x64
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -30,7 +30,9 @@ jobs:
       - name: Check SDK types
         run: npm run typecheck
       - name: Test SDK and examples
-        run: npm test
+        run: |
+          npm test
+          node --test tests/alias-package.test.mjs
       - name: Build and pack SDK
         run: npm run pack
       - name: Verify installed tarball
