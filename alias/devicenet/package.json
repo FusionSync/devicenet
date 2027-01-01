@@ -1,0 +1,71 @@
+{
+  "name": "devicenet",
+  "version": "0.1.0-alpha.1",
+  "description": "Unscoped compatibility alias package that re-exports @fusionsync/devicenet (ESM, CJS, and TypeScript declarations).",
+  "license": "MIT",
+  "author": "Ryan Carter <fusyn.top@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FusionSync/devicenet.git",
+    "directory": "alias/devicenet"
+  },
+  "homepage": "https://github.com/FusionSync/devicenet#readme",
+  "bugs": {
+    "url": "https://github.com/FusionSync/devicenet/issues"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "type": "module",
+  "main": "./index.cjs",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js",
+      "require": "./index.cjs"
+    },
+    "./builtins": {
+      "types": "./builtins.d.ts",
+      "import": "./builtins.js",
+      "require": "./builtins.cjs"
+    },
+    "./utilities": {
+      "types": "./utilities.d.ts",
+      "import": "./utilities.js",
+      "require": "./utilities.cjs"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.cjs",
+    "index.d.ts",
+    "builtins.js",
+    "builtins.cjs",
+    "builtins.d.ts",
+    "utilities.js",
+    "utilities.cjs",
+    "utilities.d.ts",
+    "README.md"
+  ],
+  "dependencies": {
+    "@fusionsync/devicenet": "0.1.0-alpha.1"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/",
+    "tag": "next"
+  },
+  "scripts": {
+    "prepublishOnly": "node -e \"throw new Error('Publish @fusionsync/devicenet first, then pack and publish alias/devicenet via the verified .tgz. See alias/devicenet/README.md.')\""
+  },
+  "keywords": [
+    "devicenet",
+    "device-network",
+    "peer-to-peer",
+    "webrtc",
+    "derp",
+    "fusionsync"
+  ]
+}

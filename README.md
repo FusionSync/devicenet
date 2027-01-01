@@ -19,6 +19,8 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+> Part of the Fusion open-source matrix (L1 endpoint connectivity SDK). See [`WORLD.md`](../fusion/WORLD.md) (GitHub: [`https://github.com/FusionSync/fusion/blob/main/WORLD.md`](https://github.com/FusionSync/fusion/blob/main/WORLD.md)) for the overall architecture, glossary, and design iron laws.
+
 DeviceNet gives applications a consistent way to discover, authorize and communicate with other devices. Address a peer by its cryptographic device identity, open a named application protocol, and exchange data through a bidirectional Channel—without coupling business code to a specific network stack or account platform.
 
 Each participating device runs its own DeviceNet Runtime. Start with built-in providers, integrate an existing directory or authorization service, or add a transport that fits your environment. A central DeviceNet server is not required.
@@ -135,6 +137,26 @@ Open both local URLs, exchange device descriptions, verify and trust each device
 For automated device discovery and WebRTC signaling in the local lab, start the [test Hub](examples/device-network-hub/README.md) and pass `--hub=ws://127.0.0.1:18890` to both Explorer instances. The example Hub is intentionally loopback-only; use an SSH tunnel when a remote test device needs to reach it.
 
 See the [Explorer guide](examples/device-network-explorer/README.md) for the complete workflow and network options.
+
+## Installation
+
+The canonical scoped npm package is **`@fusionsync/devicenet`** (with an unscoped **`devicenet`** compatibility alias maintained in [`alias/devicenet/`](alias/devicenet/README.md) that re-exports `@fusionsync/devicenet` for ESM, CJS, and TypeScript):
+
+```bash
+# Recommended (scoped package)
+npm install @fusionsync/devicenet
+
+# Unscoped compatibility alias (re-exports @fusionsync/devicenet)
+npm install devicenet
+```
+
+```ts
+import { createDeviceNetwork } from '@fusionsync/devicenet'
+import { DNTcpTransportProvider } from '@fusionsync/devicenet/builtins'
+import { encodeDeviceQr } from '@fusionsync/devicenet/utilities'
+```
+
+See [`alias/devicenet/README.md`](alias/devicenet/README.md) and [`docs/contributing/release.md`](docs/contributing/release.md) for the two-package release order (`@fusionsync/devicenet` first, then `devicenet`).
 
 ## Build from source
 

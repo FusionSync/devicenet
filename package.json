@@ -1,5 +1,5 @@
 {
-  "name": "devicenet",
+  "name": "@fusionsync/devicenet",
   "version": "0.1.0-alpha.1",
   "description": "A composable device networking SDK with built-in and pluggable discovery, trust, transport, and unified communication channels.",
   "license": "MIT",
@@ -17,15 +17,18 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./builtins": {
       "types": "./dist/builtins/index.d.ts",
-      "import": "./dist/builtins/index.js"
+      "import": "./dist/builtins/index.js",
+      "default": "./dist/builtins/index.js"
     },
     "./utilities": {
       "types": "./dist/utilities/index.d.ts",
-      "import": "./dist/utilities/index.js"
+      "import": "./dist/utilities/index.js",
+      "default": "./dist/utilities/index.js"
     }
   },
   "scripts": {
