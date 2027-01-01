@@ -17,10 +17,10 @@ export interface DNConnectionInfo {
   readonly trustExpiresAt?: number
   readonly path?: DNConnectionPathInfo
 }
-export type DNPathRoute = 'lan_tcp' | 'webrtc_direct' | 'webrtc_turn' | 'circuit_relay' | 'unknown'
+export type DNPathRoute = 'lan_tcp' | 'webrtc_direct' | 'webrtc_turn' | 'circuit_relay' | 'derp' | 'unknown'
 export interface DNConnectionPathInfo {
   readonly kind: 'direct' | 'relay' | 'unknown'
-  readonly mechanism?: 'tcp' | 'webrtc' | 'circuit-relay' | string
+  readonly mechanism?: 'tcp' | 'webrtc' | 'circuit-relay' | 'derp' | string
   readonly route?: DNPathRoute
   readonly localCandidateType?: string
   readonly remoteCandidateType?: string

@@ -45,7 +45,7 @@ DeviceNet puts these concerns behind a small set of contracts.
 | :--- | :--- | :--- |
 | **Discovery** — exchange device descriptions and endpoints | Manual, mDNS | HTTP directory, MQTT, enterprise registry |
 | **Trust** — authorize an authenticated device identity | Local public-key-bound trust | Account authorization, organization policy |
-| **Transport** — establish a secure connection and carry Channels | TCP, WebRTC, Circuit Relay v2 | Secure tunnel, private network, another compatible transport |
+| **Transport** — establish a secure connection and carry Channels | TCP, WebRTC, Tailscale DERP, Circuit Relay v2 | Secure tunnel, private network, another compatible transport |
 
 These are independent extension points. You can replace only Discovery, add a platform Trust provider, or register another Transport while keeping the other components unchanged. Built-in and custom providers use the same public contracts.
 
@@ -162,7 +162,7 @@ The repository is currently at **0.1.0-alpha.1**. Use the source repository and 
 | Integrate DeviceNet into an application | [Getting started](docs/guide/getting-started.md) |
 | Exchange device descriptions and manage trust | [Devices](docs/guide/basics/devices.md) |
 | Send messages, bytes and files | [Communication](docs/guide/basics/communication.md) · [File transfer](docs/guide/basics/file-transfer.md) |
-| Configure transports and connection reuse | [Transports](docs/guide/advanced/transports.md) · [Routing](docs/guide/advanced/routing.md) |
+| Configure transports and connection reuse | [Transports](docs/guide/advanced/transports.md) · [Tailscale DERP relay](docs/derp-relay.md) · [Routing](docs/guide/advanced/routing.md) |
 | Integrate my own platform or network | [Extension guide](docs/guide/extending/index.md) |
 
 The hosted documentation is available at [fusionsync.github.io/devicenet](https://fusionsync.github.io/devicenet/). The Markdown guides in this repository remain the canonical source.

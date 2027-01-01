@@ -233,7 +233,10 @@ export class DNConnectionManager {
     return base.filter((candidate) => {
       const providerType = String(candidate.entry.provider.type).toLowerCase()
       const endpointType = String(candidate.endpoint.transport).toLowerCase()
-      return !providerType.includes('relay') && !endpointType.includes('relay')
+      return !providerType.includes('relay')
+        && !endpointType.includes('relay')
+        && !providerType.includes('derp')
+        && !endpointType.includes('derp')
     })
   }
 
