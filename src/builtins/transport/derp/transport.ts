@@ -12,7 +12,13 @@ import {
 } from './crypto.js'
 import { DNDerpClient, normalizeDerpUrl } from './client.js'
 import type { DerpPeerGoneReasonCode } from './protocol.js'
-import { DNDerpConnection, OuterPacketKind, parseOuterPacket } from './session.js'
+import {
+  DNDerpConnection,
+  OuterPacketKind,
+  detectIncompatibleOuterPacket,
+  encodeOuterPacketWithMagic,
+  parseOuterPacket,
+} from './session.js'
 
 const log = createLogger('transport:derp')
 
@@ -464,66 +470,107 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
     srcKey: Uint8Array,
     packet: Uint8Array,
   ): void {
-    if (!this.context || !this.localDerpKeyHex) return
-    const parsed = parseOuterPacket(packet)
-    if (!parsed) {
-      log.debug('packet.ignored_non_dn url=%s bytes=%d', canonicalUrl, packet.byteLength)
-      return
-    }
-    const srcKeyHex = toHex(srcKey)
-    const existing = this.sessions.get(parsed.sessionIdHex)
-    if (existing) {
-      existing.connection.handleIncomingPacket(srcKeyHex, parsed)
-      return
-    }
-
-    if (parsed.kind !== OuterPacketKind.HandshakeHello) {
-      return
-    }
-    if (this.pendingInboundTimers.size >= this.maxPendingInbound) {
-      log.debug('inbound.limit_reached url=%s max=%d', canonicalUrl, this.maxPendingInbound)
-      return
-    }
-
-    const srcKeyCopy = Uint8Array.from(srcKey)
-    const session = new DNDerpConnection({
-      sessionId: parsed.sessionId,
-      initiator: false,
-      relayUrl: client.urlInfo.originalUrl,
-      localIdentity: this.context.localIdentity,
-      localKey: this.context.localKey,
-      localDerpKeyHex: this.localDerpKeyHex,
-      remoteDerpKeyHex: srcKeyHex,
-      binding: { group: 'default', usage: 'shared' },
-      capabilities: this.capabilities,
-      heartbeatIntervalMs: this.heartbeatIntervalMs,
-      heartbeatTimeoutMs: this.heartbeatTimeoutMs,
-      sendPacket: (outPacket) => {
-        client.sendPacket(srcKeyCopy, outPacket)
-      },
-      acceptInbound: async (conn) => {
-        const ctx = this.context
-        if (!ctx) throw new DNError('PROVIDER_UNAVAILABLE', 'DERP provider is not started')
-        await ctx.accept(conn)
-        this.clearPendingInboundTimer(conn.sessionIdHex)
-      },
-      onDispose: (sessionIdHex) => {
-        this.clearPendingInboundTimer(sessionIdHex)
-        this.sessions.delete(sessionIdHex)
-      },
-    })
-
-    this.sessions.set(session.sessionIdHex, { connection: session, canonicalUrl })
-    const timer = setTimeout(() => {
-      this.pendingInboundTimers.delete(session.sessionIdHex)
-      if (!session.isAuthenticated) {
-        session.abort(new DNError('CONNECT_TIMEOUT', 'Inbound DERP handshake timed out'))
+    try {
+      if (!this.context || !this.localDerpKeyHex) return
+      const parsed = parseOuterPacket(packet)
+      if (!parsed) {
+        const incompatible = detectIncompatibleOuterPacket(packet)
+        if (incompatible) {
+          log.error(
+            'packet.incompatible_version url=%s magic=%s kind=0x%s',
+            canonicalUrl,
+            incompatible.magicText,
+            incompatible.kind.toString(16),
+          )
+          if (incompatible.kind === OuterPacketKind.HandshakeHello) {
+            try {
+              const rejectPayload = Buffer.from(
+                JSON.stringify({
+                  kind: 'reject',
+                  code: 'PROTOCOL_UNSUPPORTED',
+                  message: `Incompatible DERP E2E framing version ${incompatible.magicText} (expected DND2 / AES-256-GCM)`,
+                }),
+                'utf8',
+              )
+              client.sendPacket(
+                srcKey,
+                encodeOuterPacketWithMagic(
+                  incompatible.magic,
+                  OuterPacketKind.HandshakeReject,
+                  incompatible.sessionId,
+                  rejectPayload,
+                ),
+              )
+            } catch {
+              // Best-effort version mismatch rejection
+            }
+          }
+          return
+        }
+        log.debug('packet.ignored_non_dn url=%s bytes=%d', canonicalUrl, packet.byteLength)
+        return
       }
-    }, this._dialTimeoutMs)
-    timer.unref?.()
-    this.pendingInboundTimers.set(session.sessionIdHex, timer)
+      const srcKeyHex = toHex(srcKey)
+      const existing = this.sessions.get(parsed.sessionIdHex)
+      if (existing) {
+        existing.connection.handleIncomingPacket(srcKeyHex, parsed)
+        return
+      }
 
-    session.handleIncomingPacket(srcKeyHex, parsed)
+      if (parsed.kind !== OuterPacketKind.HandshakeHello) {
+        return
+      }
+      if (this.pendingInboundTimers.size >= this.maxPendingInbound) {
+        log.debug('inbound.limit_reached url=%s max=%d', canonicalUrl, this.maxPendingInbound)
+        return
+      }
+
+      const srcKeyCopy = Uint8Array.from(srcKey)
+      const session = new DNDerpConnection({
+        sessionId: parsed.sessionId,
+        initiator: false,
+        relayUrl: client.urlInfo.originalUrl,
+        localIdentity: this.context.localIdentity,
+        localKey: this.context.localKey,
+        localDerpKeyHex: this.localDerpKeyHex,
+        remoteDerpKeyHex: srcKeyHex,
+        binding: { group: 'default', usage: 'shared' },
+        capabilities: this.capabilities,
+        heartbeatIntervalMs: this.heartbeatIntervalMs,
+        heartbeatTimeoutMs: this.heartbeatTimeoutMs,
+        sendPacket: (outPacket) => {
+          client.sendPacket(srcKeyCopy, outPacket)
+        },
+        acceptInbound: async (conn) => {
+          const ctx = this.context
+          if (!ctx) throw new DNError('PROVIDER_UNAVAILABLE', 'DERP provider is not started')
+          await ctx.accept(conn)
+          this.clearPendingInboundTimer(conn.sessionIdHex)
+        },
+        onDispose: (sessionIdHex) => {
+          this.clearPendingInboundTimer(sessionIdHex)
+          this.sessions.delete(sessionIdHex)
+        },
+      })
+
+      this.sessions.set(session.sessionIdHex, { connection: session, canonicalUrl })
+      const timer = setTimeout(() => {
+        try {
+          this.pendingInboundTimers.delete(session.sessionIdHex)
+          if (!session.isAuthenticated) {
+            session.abort(new DNError('CONNECT_TIMEOUT', 'Inbound DERP handshake timed out'))
+          }
+        } catch (error) {
+          log.error('inbound.timeout.failed url=%s code=%s', canonicalUrl, errorCode(error))
+        }
+      }, this._dialTimeoutMs)
+      timer.unref?.()
+      this.pendingInboundTimers.set(session.sessionIdHex, timer)
+
+      session.handleIncomingPacket(srcKeyHex, parsed)
+    } catch (error) {
+      log.error('packet.dispatch.failed url=%s code=%s', canonicalUrl, errorCode(error))
+    }
   }
 
   private handleDerpPeerGone(
@@ -531,12 +578,16 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
     peerKey: Uint8Array,
     reason: DerpPeerGoneReasonCode,
   ): void {
-    const peerKeyHex = toHex(peerKey)
-    log.debug('peer.gone url=%s peerKey=%s reason=%d', canonicalUrl, peerKeyHex.slice(0, 12), reason)
-    for (const entry of [...this.sessions.values()]) {
-      if (entry.canonicalUrl === canonicalUrl && entry.connection.remoteDerpKey === peerKeyHex) {
-        entry.connection.handlePeerGone(reason)
+    try {
+      const peerKeyHex = toHex(peerKey)
+      log.debug('peer.gone url=%s peerKey=%s reason=%d', canonicalUrl, peerKeyHex.slice(0, 12), reason)
+      for (const entry of [...this.sessions.values()]) {
+        if (entry.canonicalUrl === canonicalUrl && entry.connection.remoteDerpKey === peerKeyHex) {
+          entry.connection.handlePeerGone(reason)
+        }
       }
+    } catch (error) {
+      log.error('peer.gone.failed url=%s code=%s', canonicalUrl, errorCode(error))
     }
   }
 

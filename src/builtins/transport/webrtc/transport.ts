@@ -107,7 +107,11 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
     this.context = context
     this.options.signaling.configure?.(context.localIdentity, context.localKey)
     this.endpointDispose = context.publishEndpoints([{ transport: this.type, address: { signaling: this.options.signalingName ?? 'manual', peerRef: context.localIdentity.id } }])
-    this.disposeSignaling = this.options.signaling.subscribe((message) => this.handleSignal(message))
+    this.disposeSignaling = this.options.signaling.subscribe((message) => {
+      void this.handleSignal(message).catch((error) => {
+        log.error('signal.handle.failed type=%s code=%s', message.type, errorCode(error))
+      })
+    })
   }
 
   async stop(): Promise<void> {
@@ -305,12 +309,16 @@ class DNWebRTCConnection implements C.DNTransportConnection {
     this.authenticated.catch(() => {})
     if (channel) this.bindControlChannel(channel, true)
     pc.iceConnectionStateChange.subscribe(() => {
-      this.refreshPath(true)
+      try { this.refreshPath(true) } catch (error) { log.debug('path.refresh.failed id=%s code=%s', this.id, errorCode(error)) }
     })
     pc.connectionStateChange.subscribe((state) => {
-      log.info('peerConnection.state id=%s state=%s', this.id, state)
-      if (state === 'connected') this.refreshPath(true)
-      if (state === 'failed' || state === 'disconnected') this.abort(new DNError('CONNECTION_LOST', 'WebRTC connection lost'))
+      try {
+        log.info('peerConnection.state id=%s state=%s', this.id, state)
+        if (state === 'connected') this.refreshPath(true)
+        if (state === 'failed' || state === 'disconnected') this.abort(new DNError('CONNECTION_LOST', 'WebRTC connection lost'))
+      } catch (error) {
+        this.abort(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -449,17 +457,24 @@ class DNWebRTCConnection implements C.DNTransportConnection {
       state.channel.close()
     }
     this.controlChannel?.close()
-    void this.pc.close()
+    void this.pc.close().catch(() => {})
     this.finish({ kind: 'aborted', error: { code: reason instanceof DNError ? reason.code : 'CONNECTION_LOST', message: reason.message } })
   }
 
   private bindControlChannel(channel: RTCDataChannel, outbound: boolean): void {
     channel.binaryType = 'nodebuffer'
     channel.stateChanged.subscribe((state) => {
-      if (state === 'open' && outbound) this.sendHello()
-      if (state === 'closed' && !this.closing) this.abort(new DNError('CONNECTION_LOST', 'WebRTC control channel closed'))
+      try {
+        if (state === 'open' && outbound) this.sendHello()
+        if (state === 'closed' && !this.closing) this.abort(new DNError('CONNECTION_LOST', 'WebRTC control channel closed'))
+      } catch (error) {
+        this.abort(error instanceof Error ? error : new Error(String(error)))
+      }
     })
-    channel.onMessage.subscribe((data) => { void this.handleControlMessage(typeof data === 'string' ? Buffer.from(data) : data) })
+    channel.onMessage.subscribe((data) => {
+      void this.handleControlMessage(typeof data === 'string' ? Buffer.from(data) : data)
+        .catch((error) => this.abort(error instanceof Error ? error : new Error(String(error))))
+    })
     channel.error.subscribe((error) => this.abort(error))
   }
 
@@ -468,14 +483,21 @@ class DNWebRTCConnection implements C.DNTransportConnection {
     if (!state) return
     channel.binaryType = 'nodebuffer'
     channel.stateChanged.subscribe((status) => {
-      if (status === 'open' && outbound && state.pending?.protocol) this.sendBusinessControl(channel, { kind: 'open', protocol: state.pending.protocol })
-      if (status === 'closed' && !this.closing) {
-        const current = this.businessChannels.get(channel)
-        if (current?.localEnded && current.remoteEnded) this.finishBusinessNormally(channel)
-        else this.closeBusinessChannel(channel, new DNError('CONNECTION_LOST', 'WebRTC business channel closed'))
+      try {
+        if (status === 'open' && outbound && state.pending?.protocol) this.sendBusinessControl(channel, { kind: 'open', protocol: state.pending.protocol })
+        if (status === 'closed' && !this.closing) {
+          const current = this.businessChannels.get(channel)
+          if (current?.localEnded && current.remoteEnded) this.finishBusinessNormally(channel)
+          else this.closeBusinessChannel(channel, new DNError('CONNECTION_LOST', 'WebRTC business channel closed'))
+        }
+      } catch (error) {
+        this.closeBusinessChannel(channel, error instanceof Error ? error : new Error(String(error)))
       }
     })
-    channel.onMessage.subscribe((data) => { void this.handleBusinessMessage(channel, typeof data === 'string' ? Buffer.from(data) : data) })
+    channel.onMessage.subscribe((data) => {
+      void this.handleBusinessMessage(channel, typeof data === 'string' ? Buffer.from(data) : data)
+        .catch((error) => this.closeBusinessChannel(channel, error instanceof Error ? error : new Error(String(error))))
+    })
     channel.error.subscribe((error) => this.closeBusinessChannel(channel, error))
   }
 
@@ -602,7 +624,14 @@ class DNWebRTCConnection implements C.DNTransportConnection {
       accept: async () => { if (used) throw new DNError('CHANNEL_BUSY', 'Inbound stream was already handled'); used = true; state.opened = true; state.stream = new DNWebRTCChannelIO(channel, this.maxBufferedBytes, () => this.markLocalEnd(channel)); this.sendBusinessControl(channel, { kind: 'open-ok' }); return state.stream },
       reject: async (error) => { if (used) return; used = true; this.sendBusinessControl(channel, { kind: 'open-reject', code: error.code, message: error.message }); this.closeBusinessChannel(channel, new DNError(error.code, error.message)) },
     }
-    void handler(request)
+    void Promise.resolve(handler(request)).catch((error) => {
+      if (!used) {
+        used = true
+        const failure = error instanceof DNError ? error : new DNError('CHANNEL_REJECTED', 'Inbound WebRTC stream handler failed', { cause: error })
+        try { this.sendBusinessControl(channel, { kind: 'open-reject', code: failure.code, message: failure.message }) } catch { /* channel closing */ }
+        this.closeBusinessChannel(channel, failure)
+      }
+    })
   }
 
   sendControlFrame(control: Control): void { log.debug('control.send id=%s kind=%j', this.id, control.kind); this.requireControlChannel().send(Buffer.concat([Buffer.from([CONTROL]), Buffer.from(JSON.stringify(control))])) }

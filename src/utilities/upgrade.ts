@@ -117,7 +117,11 @@ class DNUpgradedConnection implements DNTransportConnection {
     return this.byteChannel()
   }
 
-  onChannel(handler: DNInboundChannelHandler): Dispose { this.handler = handler; void this.waitForInboundOpen(); return () => { if (this.handler === handler) this.handler = undefined } }
+  onChannel(handler: DNInboundChannelHandler): Dispose {
+    this.handler = handler
+    void this.waitForInboundOpen().catch((error) => this.abort(error instanceof Error ? error : new Error(String(error))))
+    return () => { if (this.handler === handler) this.handler = undefined }
+  }
   async close(): Promise<void> { if (this.closing) return this.closed.then(() => undefined); this.closing = true; this.socket.end(); await onceClose(this.socket); this.resolveClosed({ kind: 'normal' }) }
   abort(error?: Error): void { if (this.closing) return; this.closing = true; this.socket.destroy(error); this.resolveClosed({ kind: 'aborted', error: { code: error instanceof DNError ? error.code : 'CONNECTION_LOST', message: error?.message ?? 'Secure duplex aborted' } }) }
 

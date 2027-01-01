@@ -1,6 +1,6 @@
 import { createLogger, errorCode } from '../../../internal/logger.js'
 const log = createLogger('transport:tcp')
-import { createPublicKey, verify, randomBytes, type KeyObject } from 'node:crypto'
+import { createPublicKey, getCiphers, verify, randomBytes, type KeyObject } from 'node:crypto'
 import { Duplex } from 'node:stream'
 import type * as C from '../../../contracts/index.js'
 import { DNError } from '../../../errors.js'
@@ -8,7 +8,7 @@ import { deriveDeviceId } from '../../../internal/identity.js'
 import { consumeNativeKey } from '../../../internal/native-identity.js'
 import { createLibp2p, type Libp2p } from 'libp2p'
 import { tcp } from '@libp2p/tcp'
-import { noise } from '@libp2p/noise'
+import { noise, pureJsCrypto } from '@libp2p/noise'
 import { yamux } from '@libp2p/yamux'
 import { identify } from '@libp2p/identify'
 import { keys as libp2pKeys } from '@libp2p/crypto'
@@ -101,14 +101,22 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
       privateKey,
       addresses: { listen },
       transports: this.options.transportFactories ?? [tcp()],
-      connectionEncrypters: [noise()],
+      connectionEncrypters: [createNoiseEncrypter()],
       streamMuxers: [yamux()],
       services: { identify: identify() },
       connectionManager: { maxConnections: this.options.maxPending },
       ...(this.options.faultTolerantListen ? { transportManager: { faultTolerance: 1 } } : {}),
     })
-    await this.node.handle(HANDSHAKE_PROTOCOL, (stream, connection) => { void this.handleHandshake(stream, connection) }, { runOnLimitedConnection: true })
-    await this.node.handle(BUSINESS_PROTOCOL, (stream, connection) => { void this.handleBusiness(stream, connection) }, { runOnLimitedConnection: true })
+    await this.node.handle(HANDSHAKE_PROTOCOL, (stream, connection) => {
+      void this.handleHandshake(stream, connection).catch((error) => {
+        log.error('handshake.unhandled name=%j code=%s', this.name, errorCode(error))
+      })
+    }, { runOnLimitedConnection: true })
+    await this.node.handle(BUSINESS_PROTOCOL, (stream, connection) => {
+      void this.handleBusiness(stream, connection).catch((error) => {
+        log.error('channel.unhandled name=%j code=%s', this.name, errorCode(error))
+      })
+    }, { runOnLimitedConnection: true })
     await this.node.start()
     if (this.options.listen) {
       this.listenPort = actualPort(this.node, this.options.listen.port)
@@ -221,7 +229,7 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
       address: address.toString(),
     }))
     if (endpoints.length === 0) {
-      void this.multiaddrDispose?.()
+      void Promise.resolve(this.multiaddrDispose?.()).catch(() => {})
       this.multiaddrDispose = undefined
       return
     }
@@ -519,6 +527,15 @@ function matchesNoisePeer(connection: Connection, encodedPublicKey: string): boo
     const actual = connection.remotePeer.publicKey?.raw
     return !!actual && actual.length === expected.length && actual.every((value, index) => value === expected[index])
   } catch { return false }
+}
+
+function createNoiseEncrypter() {
+  // BoringSSL-backed runtimes (such as Electron) omit OpenSSL's chacha20-poly1305 cipher.
+  // Explicitly use @libp2p/noise's portable pureJsCrypto whenever node:crypto lacks it.
+  if (getCiphers().includes('chacha20-poly1305')) {
+    return noise()
+  }
+  return noise({ crypto: pureJsCrypto })
 }
 
 function adaptLibp2pPrivateKey(value: unknown): PrivateKey {

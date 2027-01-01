@@ -4,7 +4,9 @@ import type * as C from '../../../contracts/index.js'
 import { DNError } from '../../../errors.js'
 import { createLogger, errorCode } from '../../../internal/logger.js'
 import {
+  E2E_PROTOCOL_VERSION,
   E2E_SESSION_ID_BYTES,
+  type DerpE2ECrypto,
   type DerpKeyPair,
   type E2ESessionKeys,
   canonicalJson,
@@ -24,7 +26,10 @@ import { DERP_MAX_PACKET_SIZE, type DerpPeerGoneReasonCode } from './protocol.js
 
 const log = createLogger('transport:derp:session')
 
-export const OUTER_MAGIC = Uint8Array.from([0x44, 0x4e, 0x44, 0x31]) // "DND1"
+/** Legacy v1 DERP E2E outer packet magic ("DND1", ChaCha20-Poly1305). */
+export const OUTER_MAGIC_V1 = Uint8Array.from([0x44, 0x4e, 0x44, 0x31])
+/** Current v2 DERP E2E outer packet magic ("DND2", AES-256-GCM). */
+export const OUTER_MAGIC = Uint8Array.from([0x44, 0x4e, 0x44, 0x32])
 export const OUTER_HEADER_BYTES = 4 + 1 + E2E_SESSION_ID_BYTES // 21 bytes
 
 export const OuterPacketKind = {
@@ -71,6 +76,7 @@ const MAX_HANDSHAKE_JSON_BYTES = 8 * 1024
 
 export interface DerpHelloMessage {
   readonly kind: 'hello'
+  readonly version: number
   readonly sessionId: string
   readonly ephPub: string
   readonly nonce: string
@@ -84,6 +90,7 @@ export interface DerpHelloMessage {
 
 export interface DerpAckMessage {
   readonly kind: 'ack'
+  readonly version: number
   readonly sessionId: string
   readonly ephPub: string
   readonly nonce: string
@@ -124,9 +131,40 @@ export function parseOuterPacket(raw: Uint8Array): ParsedOuterPacket | undefined
   }
 }
 
-export function encodeOuterPacket(kind: number, sessionId: Uint8Array, body: Uint8Array): Buffer {
+export interface IncompatibleOuterPacket {
+  readonly magic: Uint8Array
+  readonly magicText: string
+  readonly kind: number
+  readonly sessionId: Uint8Array
+  readonly sessionIdHex: string
+}
+
+export function detectIncompatibleOuterPacket(raw: Uint8Array): IncompatibleOuterPacket | undefined {
+  if (raw.byteLength < OUTER_HEADER_BYTES) return undefined
+  // Check "DND" prefix with a version byte other than current OUTER_MAGIC[3].
+  if (raw[0] !== 0x44 || raw[1] !== 0x4e || raw[2] !== 0x44 || raw[3] === OUTER_MAGIC[3]) {
+    return undefined
+  }
+  const magic = Uint8Array.from(raw.subarray(0, 4))
+  const kind = raw[4]!
+  const sessionId = Uint8Array.from(raw.subarray(5, 5 + E2E_SESSION_ID_BYTES))
+  return {
+    magic,
+    magicText: Buffer.from(magic).toString('ascii'),
+    kind,
+    sessionId,
+    sessionIdHex: toHex(sessionId),
+  }
+}
+
+export function encodeOuterPacketWithMagic(
+  magic: Uint8Array,
+  kind: number,
+  sessionId: Uint8Array,
+  body: Uint8Array,
+): Buffer {
   const out = Buffer.allocUnsafe(OUTER_HEADER_BYTES + body.byteLength)
-  out.set(OUTER_MAGIC, 0)
+  out.set(magic, 0)
   out[4] = kind & 0xff
   out.set(sessionId, 5)
   out.set(body, OUTER_HEADER_BYTES)
@@ -134,6 +172,10 @@ export function encodeOuterPacket(kind: number, sessionId: Uint8Array, body: Uin
     throw new DNError('MESSAGE_TOO_LARGE', `DERP outer packet (${out.byteLength}B) exceeds 64 KiB limit`)
   }
   return out
+}
+
+export function encodeOuterPacket(kind: number, sessionId: Uint8Array, body: Uint8Array): Buffer {
+  return encodeOuterPacketWithMagic(OUTER_MAGIC, kind, sessionId, body)
 }
 
 export interface DNDerpConnectionOptions {
@@ -152,6 +194,7 @@ export interface DNDerpConnectionOptions {
   readonly sendPacket: (packet: Uint8Array) => void
   readonly acceptInbound?: (connection: DNDerpConnection) => Promise<void>
   readonly onDispose: (sessionIdHex: string) => void
+  readonly e2eCrypto?: DerpE2ECrypto
 }
 
 interface InFlightPacket {
@@ -205,6 +248,7 @@ export class DNDerpConnection implements C.DNTransportConnection {
   private readonly sendPacketFn: (packet: Uint8Array) => void
   private readonly acceptInboundFn: ((connection: DNDerpConnection) => Promise<void>) | undefined
   private readonly onDisposeFn: (sessionIdHex: string) => void
+  private readonly e2eCrypto: DerpE2ECrypto
   private readonly heartbeatIntervalMs: number
   private readonly heartbeatTimeoutMs: number
 
@@ -268,6 +312,7 @@ export class DNDerpConnection implements C.DNTransportConnection {
     this.sendPacketFn = options.sendPacket
     this.acceptInboundFn = options.acceptInbound
     this.onDisposeFn = options.onDispose
+    this.e2eCrypto = options.e2eCrypto ?? { seal: sealE2EFrame, open: openE2EFrame }
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 10_000
     this.nextStreamId = options.initiator ? 1 : 2
@@ -317,6 +362,7 @@ export class DNDerpConnection implements C.DNTransportConnection {
     if (!this.initiator) throw new DNError('FRAME_INVALID', 'Cannot start outbound handshake on inbound connection')
     const unsigned = {
       kind: 'hello' as const,
+      version: E2E_PROTOCOL_VERSION,
       sessionId: this.sessionIdHex,
       ephPub: toBase64Url(this.localEph.publicKey),
       nonce: this.localNonce,
@@ -336,11 +382,15 @@ export class DNDerpConnection implements C.DNTransportConnection {
     if (this.closing) return
     this.safeSendRaw(wire)
     this.handshakeResendTimer = setInterval(() => {
-      if (this.closing || this.keys) {
-        this.clearHandshakeResend()
-        return
+      try {
+        if (this.closing || this.keys) {
+          this.clearHandshakeResend()
+          return
+        }
+        this.safeSendRaw(wire)
+      } catch (error) {
+        this.failConnection(error)
       }
-      this.safeSendRaw(wire)
     }, HANDSHAKE_RESEND_MS)
     this.handshakeResendTimer.unref?.()
     await raceAbort(this.authenticated, signal)
@@ -355,10 +405,10 @@ export class DNDerpConnection implements C.DNTransportConnection {
     try {
       switch (parsed.kind) {
         case OuterPacketKind.HandshakeHello:
-          void this.handleHandshakeHello(parsed.body)
+          void this.handleHandshakeHello(parsed.body).catch((error) => this.failConnection(error))
           return
         case OuterPacketKind.HandshakeAck:
-          void this.handleHandshakeAck(parsed.body)
+          void this.handleHandshakeAck(parsed.body).catch((error) => this.failConnection(error))
           return
         case OuterPacketKind.HandshakeReject:
           this.handleHandshakeReject(parsed.body)
@@ -370,10 +420,10 @@ export class DNDerpConnection implements C.DNTransportConnection {
           this.handleEncryptedAckPacket(parsed.body)
           return
         default:
-          this.abort(new DNError('FRAME_INVALID', `Unknown DERP outer packet kind 0x${parsed.kind.toString(16)}`))
+          this.failConnection(new DNError('FRAME_INVALID', `Unknown DERP outer packet kind 0x${parsed.kind.toString(16)}`))
       }
     } catch (error) {
-      this.abort(error instanceof Error ? error : new Error(String(error)))
+      this.failConnection(error)
     }
   }
 
@@ -495,187 +545,209 @@ export class DNDerpConnection implements C.DNTransportConnection {
   }
 
   private async handleHandshakeHello(body: Uint8Array): Promise<void> {
-    if (this.initiator) return
-    if (this.cachedAckWire) {
-      // Duplicate hello retransmission while waiting for confirm
-      this.safeSendRaw(this.cachedAckWire)
-      return
-    }
-    if (body.byteLength > MAX_HANDSHAKE_JSON_BYTES) {
-      throw new DNError('FRAME_INVALID', 'DERP handshake hello is too large')
-    }
-    let hello: DerpHelloMessage
     try {
-      hello = JSON.parse(Buffer.from(body).toString('utf8')) as DerpHelloMessage
+      if (this.initiator || this.closing) return
+      if (this.cachedAckWire) {
+        // Duplicate hello retransmission while waiting for confirm
+        this.safeSendRaw(this.cachedAckWire)
+        return
+      }
+      if (body.byteLength > MAX_HANDSHAKE_JSON_BYTES) {
+        throw new DNError('FRAME_INVALID', 'DERP handshake hello is too large')
+      }
+      let hello: DerpHelloMessage
+      try {
+        hello = JSON.parse(Buffer.from(body).toString('utf8')) as DerpHelloMessage
+      } catch (error) {
+        throw new DNError('FRAME_INVALID', 'Invalid DERP handshake hello JSON', { cause: error })
+      }
+      if (hello.version !== E2E_PROTOCOL_VERSION) {
+        const message = `Incompatible DERP E2E protocol version ${String(hello.version)} (expected v${E2E_PROTOCOL_VERSION})`
+        this.sendHandshakeReject('PROTOCOL_UNSUPPORTED', message)
+        throw new DNError('PROTOCOL_UNSUPPORTED', message)
+      }
+      if (
+        hello.kind !== 'hello'
+        || hello.sessionId !== this.sessionIdHex
+        || typeof hello.ephPub !== 'string'
+        || typeof hello.nonce !== 'string'
+        || hello.nonce.length === 0
+        || typeof hello.id !== 'string'
+        || typeof hello.publicKey !== 'string'
+        || hello.derpKey !== this.remoteDerpKeyHex
+        || typeof hello.group !== 'string'
+        || hello.group.length === 0
+        || (hello.usage !== 'shared' && hello.usage !== 'dedicated')
+        || typeof hello.signature !== 'string'
+      ) {
+        this.sendHandshakeReject('FRAME_INVALID', 'Invalid DERP handshake hello fields')
+        throw new DNError('FRAME_INVALID', 'Invalid DERP handshake hello fields')
+      }
+      const remotePubKey = verifyDeviceIdentity(hello.id, hello.publicKey)
+      if (!remotePubKey) {
+        this.sendHandshakeReject('IDENTITY_MISMATCH', 'Invalid DERP peer identity')
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP peer identity')
+      }
+      const unsigned = {
+        kind: 'hello' as const,
+        version: E2E_PROTOCOL_VERSION,
+        sessionId: hello.sessionId,
+        ephPub: hello.ephPub,
+        nonce: hello.nonce,
+        id: hello.id,
+        publicKey: hello.publicKey,
+        derpKey: hello.derpKey,
+        group: hello.group,
+        usage: hello.usage,
+      }
+      if (!verifyEd25519Signature(hello.publicKey, canonicalJson(unsigned), hello.signature)) {
+        this.sendHandshakeReject('IDENTITY_MISMATCH', 'Invalid DERP hello signature')
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP hello signature')
+      }
+
+      const peerEphPub = fromBase64Url(hello.ephPub)
+      if (peerEphPub.byteLength !== 32) {
+        this.sendHandshakeReject('IDENTITY_MISMATCH', 'Invalid DERP ephemeral public key')
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP ephemeral public key')
+      }
+
+      this.binding = { group: hello.group, usage: hello.usage }
+      this.remoteIdentity = { id: hello.id, publicKey: remotePubKey }
+
+      const sharedSecret = computeX25519SharedSecret(this.localEph.secretKey, peerEphPub)
+      const transcriptHash = computeE2ETranscriptHash({
+        sessionId: this.sessionId,
+        initiatorEphPub: peerEphPub,
+        responderEphPub: this.localEph.publicKey,
+        initiatorNonce: hello.nonce,
+        responderNonce: this.localNonce,
+        initiatorId: hello.id,
+        responderId: this.localIdentity.id,
+        initiatorDerpKeyHex: this.remoteDerpKeyHex,
+        responderDerpKeyHex: this.localDerpKeyHex,
+        binding: this.binding,
+      })
+      this.transcriptHash = transcriptHash
+      this.keys = deriveE2ESessionKeys(sharedSecret, transcriptHash)
+      this.startRetransmitLoop()
+
+      const unsignedAck = {
+        kind: 'ack' as const,
+        version: E2E_PROTOCOL_VERSION,
+        sessionId: this.sessionIdHex,
+        ephPub: toBase64Url(this.localEph.publicKey),
+        nonce: this.localNonce,
+        remoteNonce: hello.nonce,
+        id: this.localIdentity.id,
+        publicKey: toBase64Url(this.localIdentity.publicKey),
+        derpKey: this.localDerpKeyHex,
+        transcript: toBase64Url(transcriptHash),
+      }
+      const signature = await this.localKey.sign(Buffer.from(canonicalJson(unsignedAck), 'utf8'))
+      if (this.closing) return
+      const ack: DerpAckMessage = { ...unsignedAck, signature: toBase64Url(signature) }
+      this.cachedAckWire = encodeOuterPacket(
+        OuterPacketKind.HandshakeAck,
+        this.sessionId,
+        Buffer.from(JSON.stringify(ack), 'utf8'),
+      )
+      this.safeSendRaw(this.cachedAckWire)
     } catch (error) {
-      throw new DNError('FRAME_INVALID', 'Invalid DERP handshake hello JSON', { cause: error })
+      this.failConnection(error)
     }
-    if (
-      hello.kind !== 'hello'
-      || hello.sessionId !== this.sessionIdHex
-      || typeof hello.ephPub !== 'string'
-      || typeof hello.nonce !== 'string'
-      || hello.nonce.length === 0
-      || typeof hello.id !== 'string'
-      || typeof hello.publicKey !== 'string'
-      || hello.derpKey !== this.remoteDerpKeyHex
-      || typeof hello.group !== 'string'
-      || hello.group.length === 0
-      || (hello.usage !== 'shared' && hello.usage !== 'dedicated')
-      || typeof hello.signature !== 'string'
-    ) {
-      this.sendHandshakeReject('FRAME_INVALID', 'Invalid DERP handshake hello fields')
-      throw new DNError('FRAME_INVALID', 'Invalid DERP handshake hello fields')
-    }
-    const remotePubKey = verifyDeviceIdentity(hello.id, hello.publicKey)
-    if (!remotePubKey) {
-      this.sendHandshakeReject('IDENTITY_MISMATCH', 'Invalid DERP peer identity')
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP peer identity')
-    }
-    const unsigned = {
-      kind: 'hello' as const,
-      sessionId: hello.sessionId,
-      ephPub: hello.ephPub,
-      nonce: hello.nonce,
-      id: hello.id,
-      publicKey: hello.publicKey,
-      derpKey: hello.derpKey,
-      group: hello.group,
-      usage: hello.usage,
-    }
-    if (!verifyEd25519Signature(hello.publicKey, canonicalJson(unsigned), hello.signature)) {
-      this.sendHandshakeReject('IDENTITY_MISMATCH', 'Invalid DERP hello signature')
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP hello signature')
-    }
-
-    const peerEphPub = fromBase64Url(hello.ephPub)
-    if (peerEphPub.byteLength !== 32) {
-      this.sendHandshakeReject('IDENTITY_MISMATCH', 'Invalid DERP ephemeral public key')
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP ephemeral public key')
-    }
-
-    this.binding = { group: hello.group, usage: hello.usage }
-    this.remoteIdentity = { id: hello.id, publicKey: remotePubKey }
-
-    const sharedSecret = computeX25519SharedSecret(this.localEph.secretKey, peerEphPub)
-    const transcriptHash = computeE2ETranscriptHash({
-      sessionId: this.sessionId,
-      initiatorEphPub: peerEphPub,
-      responderEphPub: this.localEph.publicKey,
-      initiatorNonce: hello.nonce,
-      responderNonce: this.localNonce,
-      initiatorId: hello.id,
-      responderId: this.localIdentity.id,
-      initiatorDerpKeyHex: this.remoteDerpKeyHex,
-      responderDerpKeyHex: this.localDerpKeyHex,
-      binding: this.binding,
-    })
-    this.transcriptHash = transcriptHash
-    this.keys = deriveE2ESessionKeys(sharedSecret, transcriptHash)
-    this.startRetransmitLoop()
-
-    const unsignedAck = {
-      kind: 'ack' as const,
-      sessionId: this.sessionIdHex,
-      ephPub: toBase64Url(this.localEph.publicKey),
-      nonce: this.localNonce,
-      remoteNonce: hello.nonce,
-      id: this.localIdentity.id,
-      publicKey: toBase64Url(this.localIdentity.publicKey),
-      derpKey: this.localDerpKeyHex,
-      transcript: toBase64Url(transcriptHash),
-    }
-    const signature = await this.localKey.sign(Buffer.from(canonicalJson(unsignedAck), 'utf8'))
-    if (this.closing) return
-    const ack: DerpAckMessage = { ...unsignedAck, signature: toBase64Url(signature) }
-    this.cachedAckWire = encodeOuterPacket(
-      OuterPacketKind.HandshakeAck,
-      this.sessionId,
-      Buffer.from(JSON.stringify(ack), 'utf8'),
-    )
-    this.safeSendRaw(this.cachedAckWire)
   }
 
   private async handleHandshakeAck(body: Uint8Array): Promise<void> {
-    if (!this.initiator || this.keys) return
-    if (body.byteLength > MAX_HANDSHAKE_JSON_BYTES) {
-      throw new DNError('FRAME_INVALID', 'DERP handshake ack is too large')
-    }
-    let ack: DerpAckMessage
     try {
-      ack = JSON.parse(Buffer.from(body).toString('utf8')) as DerpAckMessage
+      if (!this.initiator || this.keys || this.closing) return
+      if (body.byteLength > MAX_HANDSHAKE_JSON_BYTES) {
+        throw new DNError('FRAME_INVALID', 'DERP handshake ack is too large')
+      }
+      let ack: DerpAckMessage
+      try {
+        ack = JSON.parse(Buffer.from(body).toString('utf8')) as DerpAckMessage
+      } catch (error) {
+        throw new DNError('FRAME_INVALID', 'Invalid DERP handshake ack JSON', { cause: error })
+      }
+      if (ack.version !== E2E_PROTOCOL_VERSION) {
+        throw new DNError(
+          'PROTOCOL_UNSUPPORTED',
+          `Incompatible DERP E2E protocol version ${String(ack.version)} (expected v${E2E_PROTOCOL_VERSION})`,
+        )
+      }
+      if (
+        ack.kind !== 'ack'
+        || ack.sessionId !== this.sessionIdHex
+        || ack.remoteNonce !== this.localNonce
+        || typeof ack.ephPub !== 'string'
+        || typeof ack.nonce !== 'string'
+        || ack.nonce.length === 0
+        || typeof ack.id !== 'string'
+        || typeof ack.publicKey !== 'string'
+        || ack.derpKey !== this.remoteDerpKeyHex
+        || typeof ack.transcript !== 'string'
+        || typeof ack.signature !== 'string'
+      ) {
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP handshake ack fields')
+      }
+      if (this.expectedPeerId && ack.id !== this.expectedPeerId) {
+        throw new DNError('IDENTITY_MISMATCH', 'DERP peer identity does not match expected device')
+      }
+      const remotePubKey = verifyDeviceIdentity(ack.id, ack.publicKey)
+      if (!remotePubKey) {
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP responder identity')
+      }
+      const peerEphPub = fromBase64Url(ack.ephPub)
+      if (peerEphPub.byteLength !== 32) {
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP responder ephemeral key')
+      }
+      const transcriptHash = computeE2ETranscriptHash({
+        sessionId: this.sessionId,
+        initiatorEphPub: this.localEph.publicKey,
+        responderEphPub: peerEphPub,
+        initiatorNonce: this.localNonce,
+        responderNonce: ack.nonce,
+        initiatorId: this.localIdentity.id,
+        responderId: ack.id,
+        initiatorDerpKeyHex: this.localDerpKeyHex,
+        responderDerpKeyHex: this.remoteDerpKeyHex,
+        binding: this.binding,
+      })
+      if (toBase64Url(transcriptHash) !== ack.transcript) {
+        throw new DNError('IDENTITY_MISMATCH', 'DERP handshake transcript mismatch')
+      }
+      const unsignedAck = {
+        kind: 'ack' as const,
+        version: E2E_PROTOCOL_VERSION,
+        sessionId: ack.sessionId,
+        ephPub: ack.ephPub,
+        nonce: ack.nonce,
+        remoteNonce: ack.remoteNonce,
+        id: ack.id,
+        publicKey: ack.publicKey,
+        derpKey: ack.derpKey,
+        transcript: ack.transcript,
+      }
+      if (!verifyEd25519Signature(ack.publicKey, canonicalJson(unsignedAck), ack.signature)) {
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP handshake ack signature')
+      }
+
+      const sharedSecret = computeX25519SharedSecret(this.localEph.secretKey, peerEphPub)
+      this.remoteIdentity = { id: ack.id, publicKey: remotePubKey }
+      this.transcriptHash = transcriptHash
+      this.keys = deriveE2ESessionKeys(sharedSecret, transcriptHash)
+      this.clearHandshakeResend()
+      this.startRetransmitLoop()
+
+      const confirmSig = await this.localKey.sign(transcriptHash)
+      if (this.closing) return
+      this.enqueueReliable(
+        InnerFrameType.Confirm,
+        Buffer.from(JSON.stringify({ signature: toBase64Url(confirmSig) }), 'utf8'),
+      )
     } catch (error) {
-      throw new DNError('FRAME_INVALID', 'Invalid DERP handshake ack JSON', { cause: error })
+      this.failConnection(error)
     }
-    if (
-      ack.kind !== 'ack'
-      || ack.sessionId !== this.sessionIdHex
-      || ack.remoteNonce !== this.localNonce
-      || typeof ack.ephPub !== 'string'
-      || typeof ack.nonce !== 'string'
-      || ack.nonce.length === 0
-      || typeof ack.id !== 'string'
-      || typeof ack.publicKey !== 'string'
-      || ack.derpKey !== this.remoteDerpKeyHex
-      || typeof ack.transcript !== 'string'
-      || typeof ack.signature !== 'string'
-    ) {
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP handshake ack fields')
-    }
-    if (this.expectedPeerId && ack.id !== this.expectedPeerId) {
-      throw new DNError('IDENTITY_MISMATCH', 'DERP peer identity does not match expected device')
-    }
-    const remotePubKey = verifyDeviceIdentity(ack.id, ack.publicKey)
-    if (!remotePubKey) {
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP responder identity')
-    }
-    const peerEphPub = fromBase64Url(ack.ephPub)
-    if (peerEphPub.byteLength !== 32) {
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP responder ephemeral key')
-    }
-    const transcriptHash = computeE2ETranscriptHash({
-      sessionId: this.sessionId,
-      initiatorEphPub: this.localEph.publicKey,
-      responderEphPub: peerEphPub,
-      initiatorNonce: this.localNonce,
-      responderNonce: ack.nonce,
-      initiatorId: this.localIdentity.id,
-      responderId: ack.id,
-      initiatorDerpKeyHex: this.localDerpKeyHex,
-      responderDerpKeyHex: this.remoteDerpKeyHex,
-      binding: this.binding,
-    })
-    if (toBase64Url(transcriptHash) !== ack.transcript) {
-      throw new DNError('IDENTITY_MISMATCH', 'DERP handshake transcript mismatch')
-    }
-    const unsignedAck = {
-      kind: 'ack' as const,
-      sessionId: ack.sessionId,
-      ephPub: ack.ephPub,
-      nonce: ack.nonce,
-      remoteNonce: ack.remoteNonce,
-      id: ack.id,
-      publicKey: ack.publicKey,
-      derpKey: ack.derpKey,
-      transcript: ack.transcript,
-    }
-    if (!verifyEd25519Signature(ack.publicKey, canonicalJson(unsignedAck), ack.signature)) {
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP handshake ack signature')
-    }
-
-    const sharedSecret = computeX25519SharedSecret(this.localEph.secretKey, peerEphPub)
-    this.remoteIdentity = { id: ack.id, publicKey: remotePubKey }
-    this.transcriptHash = transcriptHash
-    this.keys = deriveE2ESessionKeys(sharedSecret, transcriptHash)
-    this.clearHandshakeResend()
-    this.startRetransmitLoop()
-
-    const confirmSig = await this.localKey.sign(transcriptHash)
-    if (this.closing) return
-    this.enqueueReliable(
-      InnerFrameType.Confirm,
-      Buffer.from(JSON.stringify({ signature: toBase64Url(confirmSig) }), 'utf8'),
-    )
   }
 
   private handleHandshakeReject(body: Uint8Array): void {
@@ -723,7 +795,7 @@ export class DNDerpConnection implements C.DNTransportConnection {
     const rxDir: 0 | 1 = this.initiator ? 1 : 0
 
     // Always authenticate ciphertext before accepting or discarding duplicates!
-    const plaintext = openE2EFrame(rxKey, seq, this.sessionId, rxDir, ciphertext)
+    const plaintext = this.e2eCrypto.open(rxKey, seq, this.sessionId, rxDir, ciphertext)
     if (plaintext.byteLength < 5) {
       throw new DNError('FRAME_INVALID', 'DERP inner reliable frame is truncated')
     }
@@ -781,7 +853,7 @@ export class DNDerpConnection implements C.DNTransportConnection {
     const ciphertext = body.subarray(4)
     const rxKey = this.initiator ? keys.responderToInitiator : keys.initiatorToResponder
     const rxAckDir: 2 | 3 = this.initiator ? 3 : 2
-    const plaintext = openE2EFrame(rxKey, ackSeq, this.sessionId, rxAckDir, ciphertext)
+    const plaintext = this.e2eCrypto.open(rxKey, ackSeq, this.sessionId, rxAckDir, ciphertext)
     if (plaintext.byteLength < 8) {
       throw new DNError('FRAME_INVALID', 'DERP ack payload is truncated')
     }
@@ -840,7 +912,7 @@ export class DNDerpConnection implements C.DNTransportConnection {
     if (this.closing) return
     switch (innerType) {
       case InnerFrameType.Confirm:
-        void this.handleConfirmFrame(body)
+        void this.handleConfirmFrame(body).catch((error) => this.failConnection(error))
         return
       case InnerFrameType.Accepted:
         if (!this.initiator || this.authenticatedState) {
@@ -923,44 +995,48 @@ export class DNDerpConnection implements C.DNTransportConnection {
   }
 
   private async handleConfirmFrame(body: Uint8Array): Promise<void> {
-    if (this.initiator || this.confirmReceived || !this.transcriptHash || !this.remoteIdentity) {
-      throw new DNError('FRAME_INVALID', 'Unexpected DERP confirm frame')
-    }
-    this.confirmReceived = true
-    let signature = ''
     try {
-      const parsed = JSON.parse(Buffer.from(body).toString('utf8')) as { signature?: unknown }
-      if (typeof parsed.signature !== 'string') throw new Error('missing signature')
-      signature = parsed.signature
-    } catch (error) {
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP confirm payload', { cause: error })
-    }
-    if (!verifyEd25519Signature(toBase64Url(this.remoteIdentity.publicKey), this.transcriptHash, signature)) {
-      throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP confirm signature')
-    }
-    if (!this.acceptInboundFn) {
-      throw new DNError('PROVIDER_UNAVAILABLE', 'DERP provider cannot admit inbound connection')
-    }
-    try {
-      await this.acceptInboundFn(this)
-      if (this.closing) return
-      this.authenticatedState = true
-      this.startHeartbeat()
-      log.info('handshake.accepted.inbound id=%s peer=%s relay=%s', this.id, this.remoteIdentity.id, this.relayUrl)
-      this.resolveAuthenticated()
-      this.enqueueReliable(InnerFrameType.Accepted, EMPTY_BYTES)
-    } catch (error) {
-      const failure = error instanceof DNError ? error : new DNError('TRUST_DENIED', 'DERP connection rejected', { cause: error })
-      try {
-        this.enqueueReliable(
-          InnerFrameType.Rejected,
-          Buffer.from(JSON.stringify({ code: failure.code, message: failure.message }), 'utf8'),
-        )
-        await this.waitTxDrained(250)
-      } catch {
-        // Best-effort rejection delivery
+      if (this.initiator || this.confirmReceived || !this.transcriptHash || !this.remoteIdentity) {
+        throw new DNError('FRAME_INVALID', 'Unexpected DERP confirm frame')
       }
-      this.abort(failure)
+      this.confirmReceived = true
+      let signature = ''
+      try {
+        const parsed = JSON.parse(Buffer.from(body).toString('utf8')) as { signature?: unknown }
+        if (typeof parsed.signature !== 'string') throw new Error('missing signature')
+        signature = parsed.signature
+      } catch (error) {
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP confirm payload', { cause: error })
+      }
+      if (!verifyEd25519Signature(toBase64Url(this.remoteIdentity.publicKey), this.transcriptHash, signature)) {
+        throw new DNError('IDENTITY_MISMATCH', 'Invalid DERP confirm signature')
+      }
+      if (!this.acceptInboundFn) {
+        throw new DNError('PROVIDER_UNAVAILABLE', 'DERP provider cannot admit inbound connection')
+      }
+      try {
+        await this.acceptInboundFn(this)
+        if (this.closing) return
+        this.authenticatedState = true
+        this.startHeartbeat()
+        log.info('handshake.accepted.inbound id=%s peer=%s relay=%s', this.id, this.remoteIdentity.id, this.relayUrl)
+        this.resolveAuthenticated()
+        this.enqueueReliable(InnerFrameType.Accepted, EMPTY_BYTES)
+      } catch (error) {
+        const failure = error instanceof DNError ? error : new DNError('TRUST_DENIED', 'DERP connection rejected', { cause: error })
+        try {
+          this.enqueueReliable(
+            InnerFrameType.Rejected,
+            Buffer.from(JSON.stringify({ code: failure.code, message: failure.message }), 'utf8'),
+          )
+          await this.waitTxDrained(250)
+        } catch {
+          // Best-effort rejection delivery
+        }
+        this.abort(failure)
+      }
+    } catch (error) {
+      this.failConnection(error)
     }
   }
 
@@ -1020,7 +1096,15 @@ export class DNDerpConnection implements C.DNTransportConnection {
         this.sendStreamOpenReject(streamId, error.code, error.message)
       },
     }
-    void handler(request)
+    void Promise.resolve(handler(request)).catch((error) => {
+      if (!handled) {
+        handled = true
+        this.streams.delete(streamId)
+        const failure = error instanceof DNError ? error : new DNError('CHANNEL_REJECTED', 'Inbound DERP stream handler failed', { cause: error })
+        this.sendStreamOpenReject(streamId, failure.code, failure.message)
+      }
+      log.error('channel.handler.failed id=%s streamId=%d code=%s', this.id, streamId, errorCode(error))
+    })
   }
 
   private handleStreamOpenOk(body: Uint8Array): void {
@@ -1209,87 +1293,108 @@ export class DNDerpConnection implements C.DNTransportConnection {
   }
 
   private enqueueReliable(innerType: number, body: Uint8Array): void {
-    if (!this.keys) return
+    if (!this.keys || this.closedSettled) return
     this.txQueue.push({ innerType, body })
     this.flushTxQueue()
   }
 
   private flushTxQueue(): void {
     const keys = this.keys
-    if (!keys) return
+    if (!keys || this.closedSettled) return
     const txKey = this.initiator ? keys.initiatorToResponder : keys.responderToInitiator
     const txDir: 0 | 1 = this.initiator ? 0 : 1
 
-    while (this.txQueue.length > 0 && this.inFlight.size < MAX_IN_FLIGHT_PACKETS) {
-      const item = this.txQueue.shift()!
-      const seq = ++this.nextTxSeq
-      const piggybackAck = this.expectedRxSeq - 1
-      const plaintext = Buffer.allocUnsafe(5 + item.body.byteLength)
-      plaintext.writeUInt32BE(piggybackAck, 0)
-      plaintext[4] = item.innerType & 0xff
-      if (item.body.byteLength > 0) {
-        plaintext.set(item.body, 5)
+    try {
+      while (this.txQueue.length > 0 && this.inFlight.size < MAX_IN_FLIGHT_PACKETS) {
+        const item = this.txQueue.shift()!
+        const seq = ++this.nextTxSeq
+        const piggybackAck = this.expectedRxSeq - 1
+        const plaintext = Buffer.allocUnsafe(5 + item.body.byteLength)
+        plaintext.writeUInt32BE(piggybackAck, 0)
+        plaintext[4] = item.innerType & 0xff
+        if (item.body.byteLength > 0) {
+          plaintext.set(item.body, 5)
+        }
+        const sealed = this.e2eCrypto.seal(txKey, seq, this.sessionId, txDir, plaintext)
+        const dataBody = Buffer.allocUnsafe(4 + sealed.byteLength)
+        dataBody.writeUInt32BE(seq, 0)
+        dataBody.set(sealed, 4)
+        const wire = encodeOuterPacket(OuterPacketKind.Data, this.sessionId, dataBody)
+        const now = Date.now()
+        this.inFlight.set(seq, {
+          seq,
+          wire,
+          sentAt: now,
+          nextRetryAt: now + RETRANSMIT_INITIAL_RTO_MS,
+          rtoMs: RETRANSMIT_INITIAL_RTO_MS,
+          attempts: 0,
+          dupAcks: 0,
+        })
+        this.packetsSinceAck = 0
+        this.clearAckDelayTimer()
+        this.safeSendRaw(wire)
       }
-      const sealed = sealE2EFrame(txKey, seq, this.sessionId, txDir, plaintext)
-      const dataBody = Buffer.allocUnsafe(4 + sealed.byteLength)
-      dataBody.writeUInt32BE(seq, 0)
-      dataBody.set(sealed, 4)
-      const wire = encodeOuterPacket(OuterPacketKind.Data, this.sessionId, dataBody)
-      const now = Date.now()
-      this.inFlight.set(seq, {
-        seq,
-        wire,
-        sentAt: now,
-        nextRetryAt: now + RETRANSMIT_INITIAL_RTO_MS,
-        rtoMs: RETRANSMIT_INITIAL_RTO_MS,
-        attempts: 0,
-        dupAcks: 0,
-      })
-      this.packetsSinceAck = 0
-      this.clearAckDelayTimer()
-      this.safeSendRaw(wire)
-    }
 
-    if (this.txQueue.length < MAX_TX_QUEUE_FRAMES && this.txSpaceWaiters.length > 0) {
-      for (const resolve of this.txSpaceWaiters.splice(0)) resolve()
+      if (this.txQueue.length < MAX_TX_QUEUE_FRAMES && this.txSpaceWaiters.length > 0) {
+        for (const resolve of this.txSpaceWaiters.splice(0)) resolve()
+      }
+    } catch (error) {
+      this.txQueue.length = 0
+      if (!this.closing) {
+        this.failConnection(error)
+      } else {
+        log.debug('tx.flush.failed_while_closing id=%s code=%s', this.id, errorCode(error))
+      }
     }
   }
 
   private sendStandaloneAck(): void {
     const keys = this.keys
     if (!keys || this.closedSettled) return
-    this.packetsSinceAck = 0
-    this.clearAckDelayTimer()
+    try {
+      this.packetsSinceAck = 0
+      this.clearAckDelayTimer()
 
-    const cumulativeAck = this.expectedRxSeq - 1
-    let sackBitmap = 0
-    for (const bufferedSeq of this.rxReorder.keys()) {
-      const delta = bufferedSeq - cumulativeAck
-      if (delta >= 1 && delta <= 32) {
-        sackBitmap |= (1 << (delta - 1)) >>> 0
+      const cumulativeAck = this.expectedRxSeq - 1
+      let sackBitmap = 0
+      for (const bufferedSeq of this.rxReorder.keys()) {
+        const delta = bufferedSeq - cumulativeAck
+        if (delta >= 1 && delta <= 32) {
+          sackBitmap |= (1 << (delta - 1)) >>> 0
+        }
+      }
+
+      const ackSeq = ++this.nextAckSeq
+      const plaintext = Buffer.allocUnsafe(8)
+      plaintext.writeUInt32BE(cumulativeAck, 0)
+      plaintext.writeUInt32BE(sackBitmap >>> 0, 4)
+      const txKey = this.initiator ? keys.initiatorToResponder : keys.responderToInitiator
+      const txAckDir: 2 | 3 = this.initiator ? 2 : 3
+      const sealed = this.e2eCrypto.seal(txKey, ackSeq, this.sessionId, txAckDir, plaintext)
+      const ackBody = Buffer.allocUnsafe(4 + sealed.byteLength)
+      ackBody.writeUInt32BE(ackSeq, 0)
+      ackBody.set(sealed, 4)
+      const wire = encodeOuterPacket(OuterPacketKind.Ack, this.sessionId, ackBody)
+      this.safeSendRaw(wire)
+    } catch (error) {
+      if (!this.closing) {
+        this.failConnection(error)
+      } else {
+        log.debug('ack.send.failed_while_closing id=%s code=%s', this.id, errorCode(error))
       }
     }
-
-    const ackSeq = ++this.nextAckSeq
-    const plaintext = Buffer.allocUnsafe(8)
-    plaintext.writeUInt32BE(cumulativeAck, 0)
-    plaintext.writeUInt32BE(sackBitmap >>> 0, 4)
-    const txKey = this.initiator ? keys.initiatorToResponder : keys.responderToInitiator
-    const txAckDir: 2 | 3 = this.initiator ? 2 : 3
-    const sealed = sealE2EFrame(txKey, ackSeq, this.sessionId, txAckDir, plaintext)
-    const ackBody = Buffer.allocUnsafe(4 + sealed.byteLength)
-    ackBody.writeUInt32BE(ackSeq, 0)
-    ackBody.set(sealed, 4)
-    const wire = encodeOuterPacket(OuterPacketKind.Ack, this.sessionId, ackBody)
-    this.safeSendRaw(wire)
   }
 
   private scheduleDelayedAck(): void {
     if (this.ackDelayTimer || this.closedSettled) return
     this.ackDelayTimer = setTimeout(() => {
       this.ackDelayTimer = undefined
-      if (this.packetsSinceAck > 0) {
-        this.sendStandaloneAck()
+      try {
+        if (this.packetsSinceAck > 0) {
+          this.sendStandaloneAck()
+        }
+      } catch (error) {
+        this.failConnection(error)
       }
     }, ACK_DELAY_MS)
     this.ackDelayTimer.unref?.()
@@ -1298,18 +1403,22 @@ export class DNDerpConnection implements C.DNTransportConnection {
   private startRetransmitLoop(): void {
     if (this.retransmitTimer) return
     this.retransmitTimer = setInterval(() => {
-      if (this.closedSettled || this.inFlight.size === 0) return
-      const now = Date.now()
-      for (const entry of this.inFlight.values()) {
-        if (entry.nextRetryAt > now) continue
-        if (entry.attempts >= RETRANSMIT_MAX_ATTEMPTS) {
-          this.abort(new DNError('CONNECTION_LOST', 'DERP packet delivery timed out after retries'))
-          return
+      try {
+        if (this.closedSettled || this.inFlight.size === 0) return
+        const now = Date.now()
+        for (const entry of this.inFlight.values()) {
+          if (entry.nextRetryAt > now) continue
+          if (entry.attempts >= RETRANSMIT_MAX_ATTEMPTS) {
+            this.abort(new DNError('CONNECTION_LOST', 'DERP packet delivery timed out after retries'))
+            return
+          }
+          entry.attempts += 1
+          entry.rtoMs = Math.min(RETRANSMIT_MAX_RTO_MS, Math.round(entry.rtoMs * 1.6))
+          entry.nextRetryAt = now + entry.rtoMs
+          this.safeSendRaw(entry.wire)
         }
-        entry.attempts += 1
-        entry.rtoMs = Math.min(RETRANSMIT_MAX_RTO_MS, Math.round(entry.rtoMs * 1.6))
-        entry.nextRetryAt = now + entry.rtoMs
-        this.safeSendRaw(entry.wire)
+      } catch (error) {
+        this.failConnection(error)
       }
     }, RETRANSMIT_TICK_MS)
     this.retransmitTimer.unref?.()
@@ -1318,18 +1427,41 @@ export class DNDerpConnection implements C.DNTransportConnection {
   private startHeartbeat(): void {
     if (this.heartbeatTimer || this.heartbeatIntervalMs <= 0) return
     this.heartbeatTimer = setInterval(() => {
-      if (this.closing || !this.authenticatedState || this.pendingPing) return
-      const token = randomBytes(8)
-      const tokenHex = toHex(token)
-      const timer = setTimeout(() => {
-        this.pendingPing = undefined
-        this.abort(new DNError('CONNECTION_LOST', 'DERP peer heartbeat timed out'))
-      }, Math.max(500, this.heartbeatTimeoutMs))
-      timer.unref?.()
-      this.pendingPing = { tokenHex, sentAt: Date.now(), timer }
-      this.enqueueReliable(InnerFrameType.ConnPing, token)
+      try {
+        if (this.closing || !this.authenticatedState || this.pendingPing) return
+        const token = randomBytes(8)
+        const tokenHex = toHex(token)
+        const timer = setTimeout(() => {
+          try {
+            this.pendingPing = undefined
+            this.abort(new DNError('CONNECTION_LOST', 'DERP peer heartbeat timed out'))
+          } catch (error) {
+            this.failConnection(error)
+          }
+        }, Math.max(500, this.heartbeatTimeoutMs))
+        timer.unref?.()
+        this.pendingPing = { tokenHex, sentAt: Date.now(), timer }
+        this.enqueueReliable(InnerFrameType.ConnPing, token)
+      } catch (error) {
+        this.failConnection(error)
+      }
     }, this.heartbeatIntervalMs)
     this.heartbeatTimer.unref?.()
+  }
+
+  private failConnection(error: unknown, defaultCode: C.DNErrorCode = 'CONNECTION_FAILED'): void {
+    const failure = error instanceof DNError
+      ? error
+      : new DNError(defaultCode, error instanceof Error ? error.message : String(error), { cause: error })
+    log.error('session.fault id=%s code=%s message=%s', this.id, failure.code, failure.message)
+    if (!this.closing) {
+      this.abort(failure)
+    } else if (!this.closedSettled) {
+      this.finish({
+        kind: 'aborted',
+        error: { code: failure.code, message: failure.message },
+      })
+    }
   }
 
   private updateRtt(rttMs: number): void {
@@ -1431,7 +1563,11 @@ export class DNDerpConnection implements C.DNTransportConnection {
     this.rxReorder.clear()
     this.txQueue.length = 0
     this.pathListeners.clear()
-    this.onDisposeFn(this.sessionIdHex)
+    try {
+      this.onDisposeFn(this.sessionIdHex)
+    } catch (error) {
+      log.debug('session.dispose.failed id=%s code=%s', this.id, errorCode(error))
+    }
     this.resolveClosed(reason)
   }
 }
@@ -1477,6 +1613,10 @@ class DNDerpChannelIO extends Duplex {
 
   destroyFromSession(error: Error): void {
     this.sessionDestroyed = true
+    if (this.listenerCount('error') === 0) {
+      this.destroy()
+      return
+    }
     this.destroy(error)
   }
 

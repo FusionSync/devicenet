@@ -178,7 +178,9 @@ export class DNDerpClient {
     if (this.running) return
     this.running = true
     this.reconnectAttempts = 0
-    void this.connectLoop()
+    void this.connectLoop().catch((error) => {
+      log.error('connectLoop.unhandled url=%s code=%s', this.urlInfo.canonicalUrl, errorCode(error))
+    })
   }
 
   async stop(): Promise<void> {
@@ -222,7 +224,9 @@ export class DNDerpClient {
     this.reconnectTimer = undefined
     this.reconnectAttempts = 0
     log.info('connect.nudge url=%s', this.urlInfo.canonicalUrl)
-    void this.connectLoop()
+    void this.connectLoop().catch((error) => {
+      log.error('connectLoop.unhandled url=%s code=%s', this.urlInfo.canonicalUrl, errorCode(error))
+    })
   }
 
   async waitConnected(timeoutMs = this.connectTimeoutMs, signal?: AbortSignal): Promise<void> {
@@ -368,22 +372,27 @@ export class DNDerpClient {
       }, Math.max(100, this.connectTimeoutMs))
 
       req.once('upgrade', (res, socket, head) => {
-        if (!this.running || this.generation !== gen) {
+        try {
+          if (!this.running || this.generation !== gen) {
+            socket.destroy()
+            finish(new DNError('CANCELLED', 'DERP client stopped during upgrade'))
+            return
+          }
+          if (res.statusCode !== 101) {
+            socket.destroy()
+            finish(new DNError('CONNECTION_FAILED', `DERP upgrade rejected with HTTP ${res.statusCode ?? 0}`))
+            return
+          }
+          const rawSocket = socket as Socket
+          if (typeof rawSocket.setNoDelay === 'function') rawSocket.setNoDelay(true)
+          if (typeof rawSocket.setKeepAlive === 'function') rawSocket.setKeepAlive(true, 30_000)
+          const headerPub = res.headers['derp-public-key']
+          const serverPubKeyHeader = typeof headerPub === 'string' ? headerPub.trim().toLowerCase() : undefined
+          finish(undefined, { socket, head, ...(serverPubKeyHeader ? { serverPubKeyHeader } : {}) })
+        } catch (error) {
           socket.destroy()
-          finish(new DNError('CANCELLED', 'DERP client stopped during upgrade'))
-          return
+          finish(error instanceof Error ? error : new Error(String(error)))
         }
-        if (res.statusCode !== 101) {
-          socket.destroy()
-          finish(new DNError('CONNECTION_FAILED', `DERP upgrade rejected with HTTP ${res.statusCode ?? 0}`))
-          return
-        }
-        const rawSocket = socket as Socket
-        if (typeof rawSocket.setNoDelay === 'function') rawSocket.setNoDelay(true)
-        if (typeof rawSocket.setKeepAlive === 'function') rawSocket.setKeepAlive(true, 30_000)
-        const headerPub = res.headers['derp-public-key']
-        const serverPubKeyHeader = typeof headerPub === 'string' ? headerPub.trim().toLowerCase() : undefined
-        finish(undefined, { socket, head, ...(serverPubKeyHeader ? { serverPubKeyHeader } : {}) })
       })
 
       req.once('response', (res) => {
@@ -530,7 +539,11 @@ export class DNDerpClient {
   ): void {
     switch (frame.kind) {
       case 'recv-packet':
-        this.onPacket?.(frame.srcKey, frame.packet)
+        try {
+          this.onPacket?.(frame.srcKey, frame.packet)
+        } catch (error) {
+          log.error('callback.onPacket.failed url=%s code=%s', this.urlInfo.canonicalUrl, errorCode(error))
+        }
         return
       case 'ping':
         if (!socket.destroyed) {
@@ -552,16 +565,28 @@ export class DNDerpClient {
       case 'keep-alive':
         return
       case 'peer-gone':
-        this.onPeerGone?.(frame.peerKey, frame.reason)
+        try {
+          this.onPeerGone?.(frame.peerKey, frame.reason)
+        } catch (error) {
+          log.error('callback.onPeerGone.failed url=%s code=%s', this.urlInfo.canonicalUrl, errorCode(error))
+        }
         return
       case 'peer-present':
-        this.onPeerPresent?.(frame.peerKey)
+        try {
+          this.onPeerPresent?.(frame.peerKey)
+        } catch (error) {
+          log.error('callback.onPeerPresent.failed url=%s code=%s', this.urlInfo.canonicalUrl, errorCode(error))
+        }
         return
       case 'health':
         if (frame.problem) {
           log.error('server.health url=%s problem=%s', this.urlInfo.canonicalUrl, frame.problem)
         }
-        this.onHealth?.(frame.problem)
+        try {
+          this.onHealth?.(frame.problem)
+        } catch (error) {
+          log.error('callback.onHealth.failed url=%s code=%s', this.urlInfo.canonicalUrl, errorCode(error))
+        }
         return
       case 'restarting': {
         log.info('server.restarting url=%s reconnectInMs=%d tryForMs=%d', this.urlInfo.canonicalUrl, frame.reconnectInMs, frame.tryForMs)
@@ -610,7 +635,9 @@ export class DNDerpClient {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined
       if (!this.running || this.generation !== gen) return
-      void this.connectLoop()
+      void this.connectLoop().catch((error) => {
+        log.error('connectLoop.unhandled url=%s code=%s', this.urlInfo.canonicalUrl, errorCode(error))
+      })
     }, Math.max(50, baseDelay + jitter))
     this.reconnectTimer.unref?.()
   }

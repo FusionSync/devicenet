@@ -42,8 +42,11 @@ export {
   type DerpServerInfoPayload,
 } from './protocol.js'
 export {
+  BORINGSSL_SAFE_AEAD_CIPHERS,
   DERP_KEY_BYTES,
   E2E_AUTH_TAG_BYTES,
+  E2E_CIPHER_ALGORITHM,
+  E2E_PROTOCOL_VERSION,
   E2E_SESSION_ID_BYTES,
   NACL_NONCE_BYTES,
   NACL_OVERHEAD_BYTES,
@@ -55,6 +58,7 @@ export {
   naclBoxSealAfterNm,
   openE2EFrame,
   sealE2EFrame,
+  type DerpE2ECrypto,
   type DerpKeyPair,
   type E2ESessionKeys,
 } from './crypto.js'
@@ -62,9 +66,13 @@ export {
   DNDerpConnection,
   OUTER_HEADER_BYTES,
   OUTER_MAGIC,
+  OUTER_MAGIC_V1,
   OuterPacketKind,
+  detectIncompatibleOuterPacket,
   encodeOuterPacket,
+  encodeOuterPacketWithMagic,
   parseOuterPacket,
   type DNDerpConnectionOptions,
+  type IncompatibleOuterPacket,
   type ParsedOuterPacket,
 } from './session.js'

@@ -19,6 +19,9 @@ import { consumeNativeKey } from '../../../internal/native-identity.js'
 export const DERP_KEY_BYTES = 32
 export const NACL_NONCE_BYTES = 24
 export const NACL_OVERHEAD_BYTES = 16
+export const E2E_PROTOCOL_VERSION = 2
+export const E2E_CIPHER_ALGORITHM = 'aes-256-gcm'
+export const BORINGSSL_SAFE_AEAD_CIPHERS = ['aes-256-gcm', 'aes-192-gcm', 'aes-128-gcm'] as const
 export const E2E_AUTH_TAG_BYTES = 16
 export const E2E_SESSION_ID_BYTES = 16
 
@@ -27,9 +30,9 @@ const SPKI_ED25519_PREFIX = Uint8Array.from([
 ])
 const DERP_NODE_KEY_SALT = Buffer.from('devicenet-derp-node-key-v1', 'utf8')
 const DERP_NODE_KEY_INFO = Buffer.from('curve25519', 'utf8')
-const E2E_TRANSCRIPT_DOMAIN = Buffer.from('devicenet-derp-e2e-v1', 'utf8')
-const E2E_KEY_I2R_INFO = Buffer.from('devicenet-derp-e2e-i2r-v1', 'utf8')
-const E2E_KEY_R2I_INFO = Buffer.from('devicenet-derp-e2e-r2i-v1', 'utf8')
+const E2E_TRANSCRIPT_DOMAIN = Buffer.from('devicenet-derp-e2e-v2', 'utf8')
+const E2E_KEY_I2R_INFO = Buffer.from('devicenet-derp-e2e-i2r-v2', 'utf8')
+const E2E_KEY_R2I_INFO = Buffer.from('devicenet-derp-e2e-r2i-v2', 'utf8')
 
 // "expand 32-byte k" in raw bytes, viewed as 4 uint32 words matching @noble/ciphers hsalsa().
 const HSALSA_SIGMA_BYTES = Uint8Array.from(Buffer.from('expand 32-byte k', 'ascii'))
@@ -48,6 +51,11 @@ export interface DerpKeyPair {
 export interface E2ESessionKeys {
   readonly initiatorToResponder: Uint8Array
   readonly responderToInitiator: Uint8Array
+}
+
+export interface DerpE2ECrypto {
+  readonly seal: typeof sealE2EFrame
+  readonly open: typeof openE2EFrame
 }
 
 /**
@@ -197,8 +205,8 @@ export function deriveE2ESessionKeys(sharedSecret: Uint8Array, transcriptHash: U
 }
 
 /**
- * Encrypts an end-to-end DERP payload using ChaCha20-Poly1305.
- * Nonce = [direction, 0, 0, 0] + 8-byte big-endian sequence number.
+ * Encrypts an end-to-end DERP payload using AES-256-GCM (supported by both OpenSSL and BoringSSL).
+ * Nonce = [direction, 0, 0, 0] + 8-byte big-endian sequence number (12 bytes).
  * AAD = sessionId (16B) + direction (1B) + seq (8B).
  */
 export function sealE2EFrame(
@@ -208,18 +216,32 @@ export function sealE2EFrame(
   direction: 0 | 1 | 2 | 3,
   plaintext: Uint8Array,
 ): Uint8Array {
+  if (key.byteLength !== DERP_KEY_BYTES) {
+    throw new DNError('CONNECTION_FAILED', 'DERP E2E encryption key must be 32 bytes')
+  }
+  if (sessionId.byteLength !== E2E_SESSION_ID_BYTES) {
+    throw new DNError('CONNECTION_FAILED', 'DERP E2E session ID must be 16 bytes')
+  }
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new DNError('CONNECTION_FAILED', 'DERP E2E sequence number must be a non-negative safe integer')
+  }
   const nonce = encodeE2ENonce(direction, seq)
   const aad = encodeE2EAad(sessionId, direction, seq)
-  const cipher = createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: E2E_AUTH_TAG_BYTES })
-  cipher.setAAD(aad, { plaintextLength: plaintext.byteLength })
-  const encrypted = cipher.update(plaintext)
-  const final = cipher.final()
-  const tag = cipher.getAuthTag()
-  return Buffer.concat([encrypted, final, tag])
+  try {
+    const cipher = createCipheriv(E2E_CIPHER_ALGORITHM, key, nonce, { authTagLength: E2E_AUTH_TAG_BYTES })
+    cipher.setAAD(aad)
+    const encrypted = cipher.update(plaintext)
+    const final = cipher.final()
+    const tag = cipher.getAuthTag()
+    return Buffer.concat([encrypted, final, tag])
+  } catch (error) {
+    if (error instanceof DNError) throw error
+    throw new DNError('CONNECTION_FAILED', 'DERP end-to-end frame encryption failed', { cause: error })
+  }
 }
 
 /**
- * Decrypts and authenticates an end-to-end DERP payload using ChaCha20-Poly1305.
+ * Decrypts and authenticates an end-to-end DERP payload using AES-256-GCM.
  */
 export function openE2EFrame(
   key: Uint8Array,
@@ -228,6 +250,15 @@ export function openE2EFrame(
   direction: 0 | 1 | 2 | 3,
   ciphertextWithTag: Uint8Array,
 ): Uint8Array {
+  if (key.byteLength !== DERP_KEY_BYTES) {
+    throw new DNError('FRAME_INVALID', 'DERP E2E decryption key must be 32 bytes')
+  }
+  if (sessionId.byteLength !== E2E_SESSION_ID_BYTES) {
+    throw new DNError('FRAME_INVALID', 'DERP E2E session ID must be 16 bytes')
+  }
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new DNError('FRAME_INVALID', 'DERP E2E sequence number must be a non-negative safe integer')
+  }
   if (ciphertextWithTag.byteLength < E2E_AUTH_TAG_BYTES) {
     throw new DNError('FRAME_INVALID', 'DERP encrypted frame is truncated')
   }
@@ -236,13 +267,14 @@ export function openE2EFrame(
   const nonce = encodeE2ENonce(direction, seq)
   const aad = encodeE2EAad(sessionId, direction, seq)
   try {
-    const decipher = createDecipheriv('chacha20-poly1305', key, nonce, { authTagLength: E2E_AUTH_TAG_BYTES })
-    decipher.setAAD(aad, { plaintextLength: ciphertext.byteLength })
+    const decipher = createDecipheriv(E2E_CIPHER_ALGORITHM, key, nonce, { authTagLength: E2E_AUTH_TAG_BYTES })
+    decipher.setAAD(aad)
     decipher.setAuthTag(tag)
     const decrypted = decipher.update(ciphertext)
     const final = decipher.final()
     return Uint8Array.from(Buffer.concat([decrypted, final]))
   } catch (error) {
+    if (error instanceof DNError) throw error
     throw new DNError('FRAME_INVALID', 'DERP end-to-end frame authentication failed', { cause: error })
   }
 }
