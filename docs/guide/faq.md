@@ -44,4 +44,4 @@ WebRTC 需要双方完成连接协商。设备目录只负责告诉应用有哪�
 
 ### 如何报告问题？
 
-使用 [GitHub Issues](https://github.com/FusionSync/devicenet/issues)。安全问题请参考 [SECURITY.md](../../SECURITY.md)，不要在公开 Issue 中发送私钥、令牌或真实信令凭据。
+使用 [GitHub Issues](https://github.com/FusionSync/devicenet/issues)。安全问题请参考 [SECURITY.md](https://github.com/FusionSync/devicenet/blob/main/SECURITY.md)，不要在公开 Issue 中发送私钥、令牌或真实信令凭据。
