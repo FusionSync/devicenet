@@ -55,8 +55,8 @@ class MockDerpServer {
     })
   }
 
-  async start() {
-    await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve))
+  async start(port = 0) {
+    await new Promise((resolve) => this.server.listen(port, '127.0.0.1', resolve))
     const addr = this.server.address()
     this.port = addr.port
     this.url = `http://127.0.0.1:${this.port}/derp`
@@ -197,7 +197,7 @@ class MockDerpServer {
   }
 }
 
-function createMemoryRuntime({ groups, trustAllow = true, reconnect } = {}) {
+function createMemoryRuntime({ groups, limits, trustAllow = true, reconnect } = {}) {
   let savedKey
   let savedDevices = []
   const discovery = new DNManualDiscoveryProvider({
@@ -211,6 +211,7 @@ function createMemoryRuntime({ groups, trustAllow = true, reconnect } = {}) {
     },
     manualDiscovery: discovery,
     ...(groups ? { groups } : {}),
+    ...(limits ? { limits } : {}),
     ...(reconnect ? { reconnect } : {}),
   })
   runtime.registerDiscovery(discovery)
@@ -800,5 +801,228 @@ test('DNDerpTransportProvider enforces remote trust denial, dedicated channels, 
     await bDenied.stop()
     await bAllowed.stop()
     await derpServer.stop()
+  }
+})
+
+test('dialCandidates reserves fallback budget so hanging WebRTC (15s timeout) never starves DERP even with 10s dialTimeoutMs', async () => {
+  const derpServer = new MockDerpServer()
+  const derpUrl = await derpServer.start()
+
+  const a = createMemoryRuntime({
+    groups: { default: { transportOrder: ['lan-tcp', 'webrtc', 'derp'] } },
+    limits: { dialTimeoutMs: 10_000 },
+  })
+  const b = createMemoryRuntime({
+    groups: { default: { transportOrder: ['lan-tcp', 'webrtc', 'derp'] } },
+    limits: { dialTimeoutMs: 10_000 },
+  })
+
+  const tcpA = new DNTcpTransportProvider({
+    name: 'lan-tcp',
+    type: 'lan-tcp',
+    listen: { host: '127.0.0.1', port: 0 },
+    advertiseHosts: ['127.0.0.1'],
+    capabilities: { multiplex: true, dedicated: false },
+    maxPending: 16,
+    dialTimeoutMs: 1_500,
+    closeTimeoutMs: 2_000,
+    allowDial: () => true,
+  })
+  const signalingA = new DNManualSignalingExchange()
+  // Sink all offers to simulate a strict enterprise firewall silently dropping UDP/STUN/ICE.
+  signalingA.onOutgoing(() => {})
+  const webrtcA = new DNWebRTCTransportProvider({
+    name: 'webrtc',
+    type: 'webrtc',
+    signaling: signalingA,
+    dialTimeoutMs: 15_000,
+  })
+  const derpA = new DNDerpTransportProvider({
+    name: 'derp',
+    type: 'derp',
+    derpUrls: [derpUrl],
+    dialTimeoutMs: 15_000,
+  })
+  const derpB = new DNDerpTransportProvider({
+    name: 'derp',
+    type: 'derp',
+    derpUrls: [derpUrl],
+    dialTimeoutMs: 15_000,
+  })
+
+  a.registerTransport(tcpA)
+  a.registerTransport(webrtcA)
+  a.registerTransport(derpA)
+  b.registerTransport(derpB)
+
+  b.handle('/test/echo/1', async (ch) => {
+    const chunk = await ch.read()
+    if (chunk) await ch.write(Buffer.concat([Buffer.from('derp-ok:'), Buffer.from(chunk)]))
+    await ch.closeWrite()
+    await ch.close()
+  })
+
+  await a.start()
+  await b.start()
+  try {
+    await Promise.all([derpA.waitReady(5_000), derpB.waitReady(5_000)])
+
+    const failedEvents = []
+    a.subscribe((ev) => {
+      if (ev.type === 'connection-failed') failedEvents.push(ev)
+    })
+
+    // Exact P0 failure scenario:
+    // 1) lan-tcp fails fast (ECONNREFUSED / RST)
+    // 2) webrtc hangs forever with a 15s provider timeout (exceeding the 10s global dialTimeoutMs)
+    // 3) derp is 3rd in transportOrder and must still receive reserved fallback budget and succeed
+    a.addDevice({
+      id: b.localIdentity.id,
+      publicKey: b.localIdentity.publicKey,
+      endpoints: [
+        { transport: 'lan-tcp', address: { host: '127.0.0.1', port: 1 } },
+        { transport: 'webrtc', address: { signaling: 'manual', peerRef: b.localIdentity.id } },
+        ...b.getLocalEndpoints().filter((e) => e.transport === 'derp'),
+      ],
+    })
+
+    const startedAt = Date.now()
+    const conn = await a.connect(b.localIdentity.id, { group: 'default' })
+    const elapsedMs = Date.now() - startedAt
+
+    assert.equal(conn.transport, 'derp')
+    assert.equal(conn.path?.kind, 'relay')
+    assert.equal(conn.path?.route, 'derp')
+    assert.equal(conn.path?.relayUrl, derpUrl)
+    assert.ok(elapsedMs < 9_500, `Expected fallback to DERP before 10s global deadline (took ${elapsedMs}ms)`)
+
+    const failedTransports = failedEvents.map((ev) => ev.endpoint?.transport)
+    assert.ok(failedTransports.includes('lan-tcp'), 'Expected lan-tcp candidate failure to be recorded')
+    assert.ok(failedTransports.includes('webrtc'), 'Expected hanging webrtc candidate to be aborted before starving derp')
+    const webrtcFailure = failedEvents.find((ev) => ev.endpoint?.transport === 'webrtc')
+    assert.equal(webrtcFailure?.error.code, 'CONNECT_TIMEOUT')
+
+    const ch = await a.openChannel(b.localIdentity.id, '/test/echo/1', { group: 'default', connection: 'shared' })
+    assert.equal(ch.connectionId, conn.id)
+    await ch.write(Buffer.from('zero-udp', 'utf8'))
+    assert.equal(await readOnceText(ch), 'derp-ok:zero-udp')
+    await ch.close()
+  } finally {
+    await a.stop()
+    await b.stop()
+    await derpServer.stop()
+  }
+})
+
+test('openChannel (auto policy) reserves fallback budget across hanging transports and nudges DERP out of boot reconnect backoff', async () => {
+  // Reserve an ephemeral port, close it so the DERP server is transiently unreachable at boot, then bind later.
+  const probe = http.createServer()
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve))
+  const reservedPort = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+  const derpUrl = `http://127.0.0.1:${reservedPort}/derp`
+
+  const a = createMemoryRuntime({
+    groups: { default: { transportOrder: ['lan-tcp', 'webrtc', 'derp'] } },
+    limits: { dialTimeoutMs: 3_000, openChannelTimeoutMs: 3_000 },
+  })
+  const b = createMemoryRuntime({
+    groups: { default: { transportOrder: ['derp'] } },
+    limits: { dialTimeoutMs: 3_000, openChannelTimeoutMs: 3_000 },
+  })
+
+  const tcpA = new DNTcpTransportProvider({
+    name: 'lan-tcp',
+    type: 'lan-tcp',
+    listen: { host: '127.0.0.1', port: 0 },
+    advertiseHosts: ['127.0.0.1'],
+    capabilities: { multiplex: true, dedicated: false },
+    maxPending: 16,
+    dialTimeoutMs: 1_500,
+    closeTimeoutMs: 2_000,
+    allowDial: () => true,
+  })
+  let webrtcDialAttempts = 0
+  let webrtcAbortedByBudget = false
+  const hangingWebrtc = {
+    name: 'webrtc',
+    type: 'webrtc',
+    capabilities: { multiplex: true, dedicated: true },
+    dialTimeoutMs: 15_000,
+    canDial: (endpoint) => endpoint.transport === 'webrtc',
+    start: () => {},
+    stop: () => {},
+    dial: (_endpoint, context) => new Promise((_resolve, reject) => {
+      webrtcDialAttempts += 1
+      context.signal?.addEventListener('abort', () => {
+        webrtcAbortedByBudget = true
+        reject(new Error('webrtc aborted'))
+      }, { once: true })
+    }),
+  }
+  // Configure a long reconnect backoff (10s) to prove dial() nudges the DERP client immediately once reachable.
+  const derpA = new DNDerpTransportProvider({
+    name: 'derp',
+    type: 'derp',
+    derpUrls: [derpUrl],
+    reconnectInitialDelayMs: 10_000,
+    reconnectMaxDelayMs: 10_000,
+    dialTimeoutMs: 15_000,
+  })
+  const derpB = new DNDerpTransportProvider({
+    name: 'derp',
+    type: 'derp',
+    derpUrls: [derpUrl],
+    reconnectInitialDelayMs: 80,
+    reconnectMaxDelayMs: 200,
+    dialTimeoutMs: 15_000,
+  })
+
+  a.registerTransport(tcpA)
+  a.registerTransport(hangingWebrtc)
+  a.registerTransport(derpA)
+  b.registerTransport(derpB)
+
+  b.handle('/test/auto/1', async (ch) => {
+    const chunk = await ch.read()
+    if (chunk) await ch.write(Buffer.concat([Buffer.from('auto:'), Buffer.from(chunk)]))
+    await ch.closeWrite()
+    await ch.close()
+  })
+
+  const derpServer = new MockDerpServer()
+  await a.start()
+  await b.start()
+  try {
+    // Allow derpA's initial boot connect attempt to fail and enter its 10s reconnect backoff.
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(derpA.isConnected(), false)
+
+    // Now bring the DERP server online; derpB connects quickly while derpA is still sleeping on 10s backoff.
+    await derpServer.start(reservedPort)
+    await derpB.waitReady(3_000)
+
+    a.addDevice({
+      id: b.localIdentity.id,
+      publicKey: b.localIdentity.publicKey,
+      endpoints: [
+        { transport: 'lan-tcp', address: { host: '127.0.0.1', port: 1 } },
+        { transport: 'webrtc', address: { signaling: 'manual', peerRef: b.localIdentity.id } },
+        ...b.getLocalEndpoints().filter((e) => e.transport === 'derp'),
+      ],
+    })
+
+    const ch = await a.openChannel(b.localIdentity.id, '/test/auto/1', { group: 'default' })
+    assert.equal(webrtcDialAttempts, 1, 'hanging webrtc tier must not be re-dialed in dedicated mode after timeout')
+    assert.equal(webrtcAbortedByBudget, true, 'hanging webrtc dial must be aborted when its tier budget expires')
+    assert.equal(derpA.isConnected(), true, 'derpA must recover immediately when dial() nudges reconnect')
+
+    await ch.write(Buffer.from('recovered', 'utf8'))
+    assert.equal(await readOnceText(ch), 'auto:recovered')
+    await ch.close()
+  } finally {
+    await a.stop()
+    await b.stop()
+    await derpServer.stop().catch(() => {})
   }
 })

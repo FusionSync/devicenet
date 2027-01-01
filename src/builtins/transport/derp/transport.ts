@@ -95,7 +95,7 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
   private headers: Readonly<Record<string, string>>
   private rejectUnauthorized: boolean
   private connectTimeoutMs: number
-  private dialTimeoutMs: number
+  private _dialTimeoutMs: number
   private readonly pingIntervalMs: number
   private readonly pingTimeoutMs: number
   private readonly heartbeatIntervalMs: number
@@ -121,7 +121,7 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
     this.headers = options.headers ? { ...options.headers } : {}
     this.rejectUnauthorized = options.rejectUnauthorized ?? true
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000
-    this.dialTimeoutMs = options.dialTimeoutMs ?? 15_000
+    this._dialTimeoutMs = options.dialTimeoutMs ?? 15_000
     this.pingIntervalMs = options.pingIntervalMs ?? 25_000
     this.pingTimeoutMs = options.pingTimeoutMs ?? 10_000
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000
@@ -129,6 +129,10 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
     this.reconnectInitialDelayMs = options.reconnectInitialDelayMs ?? 300
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 15_000
     this.maxPendingInbound = options.maxPendingInbound ?? 32
+  }
+
+  get dialTimeoutMs(): number {
+    return this._dialTimeoutMs
   }
 
   getDerpUrls(): readonly string[] {
@@ -218,7 +222,7 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
       this.connectTimeoutMs = patch.connectTimeoutMs
     }
     if (patch.dialTimeoutMs !== undefined) {
-      this.dialTimeoutMs = patch.dialTimeoutMs
+      this._dialTimeoutMs = patch.dialTimeoutMs
     }
     if (patch.derpUrls !== undefined) {
       this.derpUrls = deduplicateDerpUrls(patch.derpUrls)
@@ -279,7 +283,9 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
   }
 
   async dial(endpoint: C.DNDeviceEndpoint, context: C.DNTransportDialContext): Promise<C.DNTransportConnection> {
-    log.info('dial.start name=%j peer=%s', this.name, context.expectedPeer)
+    const startedAt = Date.now()
+    const totalTimeoutMs = Math.max(100, Math.min(context.timeoutMs ?? this._dialTimeoutMs, this._dialTimeoutMs))
+    log.info('dial.start name=%j peer=%s timeoutMs=%d', this.name, context.expectedPeer, totalTimeoutMs)
     if (!this.context || !this.keyPair || !this.localDerpKeyHex) {
       throw new DNError('PROVIDER_UNAVAILABLE', 'DERP transport provider is not started')
     }
@@ -296,13 +302,20 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
       throw new DNError('ENDPOINT_INVALID', 'Cannot dial local DERP node key')
     }
 
-    const totalTimeoutMs = Math.max(100, Math.min(context.timeoutMs ?? this.dialTimeoutMs, this.dialTimeoutMs))
-    const deadline = Date.now() + totalTimeoutMs
+    const deadline = startedAt + totalTimeoutMs
 
     // Wait for this DERP relay client to be connected before sending handshake.
+    // Nudge immediately if the client is sleeping on a reconnect backoff timer.
     if (!client.isConnected) {
+      client.triggerReconnectNow()
       const waitBudget = Math.min(Math.max(100, deadline - Date.now()), this.connectTimeoutMs)
-      await client.waitConnected(waitBudget, context.signal)
+      log.info('dial.wait_relay name=%j peer=%s url=%s waitBudgetMs=%d', this.name, context.expectedPeer, client.urlInfo.canonicalUrl, waitBudget)
+      try {
+        await client.waitConnected(waitBudget, context.signal)
+      } catch (error) {
+        log.error('dial.failed name=%j peer=%s url=%s stage=relay_connect code=%s', this.name, context.expectedPeer, client.urlInfo.canonicalUrl, errorCode(error))
+        throw error
+      }
     }
 
     const remoteDerpKeyBytes = fromHex(parsed.nodeKey, DERP_KEY_BYTES)
@@ -338,8 +351,10 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
 
     try {
       await session.startOutboundHandshake(context.signal)
+      log.info('dial.connected name=%j peer=%s url=%s elapsedMs=%d', this.name, context.expectedPeer, client.urlInfo.canonicalUrl, Date.now() - startedAt)
       return session
     } catch (error) {
+      log.error('dial.failed name=%j peer=%s url=%s stage=handshake code=%s', this.name, context.expectedPeer, client.urlInfo.canonicalUrl, errorCode(error))
       session.abort(error instanceof Error ? error : new Error(String(error)))
       throw error instanceof DNError
         ? error
@@ -504,7 +519,7 @@ export class DNDerpTransportProvider implements C.DNTransportProvider {
       if (!session.isAuthenticated) {
         session.abort(new DNError('CONNECT_TIMEOUT', 'Inbound DERP handshake timed out'))
       }
-    }, this.dialTimeoutMs)
+    }, this._dialTimeoutMs)
     timer.unref?.()
     this.pendingInboundTimers.set(session.sessionIdHex, timer)
 

@@ -95,6 +95,10 @@ export class DNRelayTransportProvider<T = unknown> implements C.DNTransportProvi
     )
   }
 
+  get dialTimeoutMs(): number {
+    return this.delegate.dialTimeoutMs
+  }
+
   canDial(endpoint: C.DNDeviceEndpoint): boolean { return endpoint.transport === this.type && this.delegate.canDial(endpoint) }
   start(context: C.DNTransportContext): Promise<void> { log.info('provider.start'); return this.delegate.start(context) }
   dial(endpoint: C.DNDeviceEndpoint, context: C.DNTransportDialContext): Promise<C.DNTransportConnection> { log.info('dial.start peer=%s', context.expectedPeer); return this.delegate.dial(endpoint, context) }

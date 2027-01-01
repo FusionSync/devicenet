@@ -73,6 +73,8 @@ export interface DNTransportProvider {
   readonly name: string // unique local instance name, used by DNChannelOptions and routes
   readonly type: TransportType // compatible Endpoint and wire protocol family/version
   readonly capabilities: DNTransportCapabilities
+  /** Optional per-provider dial timeout hint (ms) used by Core when allocating fallback budgets. */
+  readonly dialTimeoutMs?: number
   /** Synchronous local matching only: no I/O, credentials exchange or permission grants. */
   canDial(endpoint: DNDeviceEndpoint): boolean
   start(context: DNTransportContext): void | Promise<void>

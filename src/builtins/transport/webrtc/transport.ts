@@ -91,6 +91,10 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
     return this.iceServers
   }
 
+  get dialTimeoutMs(): number {
+    return this.options.dialTimeoutMs ?? 15_000
+  }
+
   canDial(endpoint: C.DNDeviceEndpoint): boolean {
     if (endpoint.transport !== this.type || !isWebRtcEndpointAddress(endpoint.address)) return false
     const signaling = (endpoint.address as DNWebRTCEndpointAddress).signaling

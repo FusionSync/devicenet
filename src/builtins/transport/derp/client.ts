@@ -212,6 +212,19 @@ export class DNDerpClient {
     }
   }
 
+  /**
+   * Cancels any pending reconnect backoff timer and immediately initiates a fresh
+   * connection attempt if the client is running and currently disconnected.
+   */
+  triggerReconnectNow(): void {
+    if (!this.running || this.isConnected || !this.reconnectTimer) return
+    clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = undefined
+    this.reconnectAttempts = 0
+    log.info('connect.nudge url=%s', this.urlInfo.canonicalUrl)
+    void this.connectLoop()
+  }
+
   async waitConnected(timeoutMs = this.connectTimeoutMs, signal?: AbortSignal): Promise<void> {
     if (this.isConnected) return
     if (!this.running) {
@@ -220,6 +233,7 @@ export class DNDerpClient {
     if (signal?.aborted) {
       throw new DNError('CANCELLED', 'DERP connection wait was cancelled')
     }
+    this.triggerReconnectNow()
     return new Promise<void>((resolve, reject) => {
       let settled = false
       const waiter = {

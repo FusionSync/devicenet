@@ -6,6 +6,11 @@ import type { ProviderRef, TransportEntry, NormalizedChannelOptions, ConnectionC
 import { DNManagedConnection } from './managed-connection.js'
 import { DNManagedChannel } from './channel.js'
 
+/** Minimum fallback budget (ms) preserved per remaining distinct transport tier. */
+const MIN_FALLBACK_TIER_RESERVE_MS = 4_000
+/** Minimum fallback budget (ms) preserved per remaining backup endpoint within the same transport tier. */
+const MIN_SAME_TIER_RESERVE_MS = 2_000
+
 export class DNConnectionManager {
   private readonly options: ConnectionManagerOptions
   private readonly connections = new Map<string, DNManagedConnection>()
@@ -61,7 +66,7 @@ export class DNConnectionManager {
 
   async connect(id: C.DeviceId, options?: C.DNConnectOptions): Promise<C.DNConnectionInfo> {
     this.assertRunning()
-    const normalized = this.normalize(options)
+    const normalized = this.normalize(options, this.options.limits.dialTimeoutMs)
     const connection = await this.acquireSharedConnection(id, normalized)
     this.rememberReconnect(id, normalized)
     return connection.snapshot()
@@ -134,21 +139,30 @@ export class DNConnectionManager {
     let lastError: Error | undefined
 
     try {
-      for (const candidate of candidates) {
+      for (let index = 0; index < candidates.length; index++) {
+        const candidate = candidates[index]!
         if (this.stopped || this.options.signal.aborted || current.state !== 'connected' || current.isDraining) {
           break
         }
-        if (Date.now() >= deadline) {
+        const remainingMs = deadline - Date.now()
+        if (remainingMs <= 0) {
           lastError = new DNError('CONNECT_TIMEOUT', 'Direct upgrade probe timed out')
           break
         }
+        const { remainingDistinctTiers, remainingSameTier } = this.countRemainingCandidates(candidates, index)
+        const attemptTimeoutMs = this.computeCandidateTimeoutMs(
+          remainingMs,
+          candidate.entry.provider,
+          remainingDistinctTiers,
+          remainingSameTier,
+        )
         let provisional: DNManagedConnection | undefined
         try {
           provisional = await this.dialCandidate(
             candidate,
             id,
             probeController.signal,
-            deadline,
+            attemptTimeoutMs,
             true,
           )
         } catch (error) {
@@ -331,11 +345,11 @@ export class DNConnectionManager {
     this.connections.clear()
   }
 
-  private normalize(options: C.DNChannelOptions = {}): NormalizedChannelOptions {
+  private normalize(options: C.DNChannelOptions = {}, defaultTimeoutMs = this.options.limits.openChannelTimeoutMs): NormalizedChannelOptions {
     const group = options.group ?? 'default'
     if (group.length === 0 || group.length > this.options.limits.maxGroupLength) throw new TypeError('Invalid channel group')
     const policy = options.connection ?? 'auto'
-    const timeoutMs = options.timeoutMs ?? this.options.limits.openChannelTimeoutMs
+    const timeoutMs = options.timeoutMs ?? defaultTimeoutMs
     return { policy, group, transport: options.transport, signal: options.signal, deadline: Date.now() + timeoutMs }
   }
 
@@ -407,25 +421,57 @@ export class DNConnectionManager {
 
   private async acquireAutomaticConnection(id: C.DeviceId, options: NormalizedChannelOptions, candidates: readonly ConnectionCandidate[], hasMultiplex: boolean, hasDedicated: boolean): Promise<DNManagedConnection> {
     if (!hasMultiplex && !hasDedicated) throw new DNError('CONNECTION_POLICY_UNSUPPORTED', 'No transport supports a usable connection policy')
-    let lastError: Error | undefined
-    const attempted = new Set<string>()
+    const tiers: ConnectionCandidate[] = []
+    const seen = new Set<string>()
     for (const candidate of candidates) {
       const name = candidate.entry.ref.name
-      if (attempted.has(name)) continue
-      attempted.add(name)
-      const candidateOptions = { ...options, transport: name }
+      if (seen.has(name)) continue
+      seen.add(name)
+      tiers.push(candidate)
+    }
+
+    let lastError: Error | undefined
+    for (let tierIndex = 0; tierIndex < tiers.length; tierIndex++) {
+      const candidate = tiers[tierIndex]!
+      const name = candidate.entry.ref.name
+      if (options.signal?.aborted || this.options.signal.aborted) {
+        throw new DNError('CANCELLED', 'Dial was cancelled')
+      }
+      const remainingMs = Math.min(this.options.limits.dialTimeoutMs, options.deadline - Date.now())
+      if (remainingMs <= 0) {
+        lastError = new DNError('CONNECT_TIMEOUT', 'Dial deadline exceeded before remaining transports could be tried')
+        break
+      }
+      const remainingTiers = tiers.length - 1 - tierIndex
+      const tierBudgetMs = this.computeTierBudgetMs(remainingMs, remainingTiers)
+      const tierDeadline = Math.min(options.deadline, Date.now() + tierBudgetMs)
+      const candidateOptions: NormalizedChannelOptions = {
+        ...options,
+        transport: name,
+        deadline: tierDeadline,
+      }
       try {
         if (candidate.entry.provider.capabilities.multiplex) {
           try {
             return await this.acquireSharedConnection(id, candidateOptions, true)
           } catch (error) {
             lastError = error instanceof Error ? error : new Error(String(error))
+            if (options.signal?.aborted || this.options.signal.aborted) {
+              throw new DNError('CANCELLED', 'Dial was cancelled', { cause: error })
+            }
             if (!candidate.entry.provider.capabilities.dedicated || !this.isTransientDialError(lastError)) throw lastError
+            // Move directly to the next fallback tier if this tier's budget was already exhausted.
+            if (Date.now() >= tierDeadline || (lastError instanceof DNError && lastError.code === 'CONNECT_TIMEOUT')) {
+              continue
+            }
           }
         }
         if (candidate.entry.provider.capabilities.dedicated) return await this.dialCandidates(id, candidateOptions, 'dedicated')
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error))
+        if (options.signal?.aborted || this.options.signal.aborted) {
+          throw new DNError('CANCELLED', 'Dial was cancelled', { cause: error })
+        }
         if (!this.isTransientDialError(lastError)) throw lastError
       }
     }
@@ -443,12 +489,12 @@ export class DNConnectionManager {
       return this.waitForCaller(existing.result, options.signal, options.deadline, () => this.releasePendingDial(key, existing))
     }
     const controller = new AbortController()
-    // The carrier attempt belongs to all current waiters. A short deadline on
-    // the first caller must not terminate a later caller's independent wait.
+    // Bound the shared dial by both the network dialTimeoutMs limit and the
+    // caller's deadline so multi-transport fallback budgets fit within the wait.
     const dialOptions: NormalizedChannelOptions = {
       ...options,
       signal: undefined,
-      deadline: Date.now() + this.options.limits.dialTimeoutMs,
+      deadline: Math.min(Date.now() + this.options.limits.dialTimeoutMs, options.deadline),
     }
     const result = this.dialCandidates(id, dialOptions, 'shared', controller.signal)
     const pending: PendingDial = { result, controller, deadline: options.deadline, waiters: 1 }
@@ -472,9 +518,28 @@ export class DNConnectionManager {
     log.debug('dial.candidates peer=%s group=%j usage=%s count=%d', id, options.group, usage, candidates.length)
     if (candidates.length === 0) throw new DNError('CONNECTION_POLICY_UNSUPPORTED', `No transport supports ${usage} connections`)
     let lastError: Error = new DNError('CONNECTION_FAILED', 'All connection candidates failed')
-    for (const candidate of candidates) {
+    const effectiveSignal = signal ?? options.signal ?? this.options.signal
+    for (let index = 0; index < candidates.length; index++) {
+      const candidate = candidates[index]!
+      const remainingMs = Math.min(this.options.limits.dialTimeoutMs, options.deadline - Date.now())
+      if (remainingMs <= 0) {
+        lastError = new DNError('CONNECT_TIMEOUT', 'Dial deadline exceeded before remaining candidates could be tried')
+        break
+      }
+      const { remainingDistinctTiers, remainingSameTier } = this.countRemainingCandidates(candidates, index)
+      const attemptTimeoutMs = this.computeCandidateTimeoutMs(
+        remainingMs,
+        candidate.entry.provider,
+        remainingDistinctTiers,
+        remainingSameTier,
+      )
       try {
-        return await this.dialCandidate({ ...candidate, binding: { ...candidate.binding, usage } }, id, signal ?? options.signal ?? this.options.signal, options.deadline)
+        return await this.dialCandidate(
+          { ...candidate, binding: { ...candidate.binding, usage } },
+          id,
+          effectiveSignal,
+          attemptTimeoutMs,
+        )
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error))
         log.error('dial.failed peer=%s provider=%j code=%s', id, candidate.entry.ref.name, errorCode(lastError))
@@ -498,26 +563,109 @@ export class DNConnectionManager {
     throw lastError
   }
 
-  private async dialCandidate(candidate: ConnectionCandidate, id: C.DeviceId, signal: AbortSignal, deadline: number, provisional = false): Promise<DNManagedConnection> {
+  private countRemainingCandidates(
+    candidates: readonly ConnectionCandidate[],
+    index: number,
+  ): { remainingDistinctTiers: number; remainingSameTier: number } {
+    const currentName = candidates[index]!.entry.ref.name
+    const distinctOtherTiers = new Set<string>()
+    let remainingSameTier = 0
+    for (let i = index + 1; i < candidates.length; i++) {
+      const name = candidates[i]!.entry.ref.name
+      if (name === currentName) {
+        remainingSameTier += 1
+      } else {
+        distinctOtherTiers.add(name)
+      }
+    }
+    return {
+      remainingDistinctTiers: distinctOtherTiers.size,
+      remainingSameTier,
+    }
+  }
+
+  private computeTierBudgetMs(remainingMs: number, remainingDistinctTiers: number): number {
+    const budget = Math.max(1, remainingMs)
+    if (remainingDistinctTiers <= 0) return budget
+    const desiredReserve = remainingDistinctTiers * MIN_FALLBACK_TIER_RESERVE_MS
+    const fairReserve = Math.floor((budget * remainingDistinctTiers) / (remainingDistinctTiers + 1))
+    const reserve = Math.min(desiredReserve, fairReserve)
+    return Math.max(1, budget - reserve)
+  }
+
+  private computeCandidateTimeoutMs(
+    remainingMs: number,
+    provider: C.DNTransportProvider,
+    remainingDistinctTiers: number,
+    remainingSameTier = 0,
+  ): number {
+    const tierBudget = this.computeTierBudgetMs(remainingMs, remainingDistinctTiers)
+    let sameTierReserve = 0
+    if (remainingSameTier > 0) {
+      const desiredSameReserve = remainingSameTier * MIN_SAME_TIER_RESERVE_MS
+      const fairSameReserve = Math.floor((tierBudget * remainingSameTier) / (remainingSameTier + 1))
+      sameTierReserve = Math.min(desiredSameReserve, fairSameReserve)
+    }
+    const candidateBudget = Math.max(1, tierBudget - sameTierReserve)
+    const providerTimeoutMs = this.getProviderDialTimeoutMs(provider)
+    return providerTimeoutMs !== undefined
+      ? Math.max(1, Math.min(candidateBudget, providerTimeoutMs))
+      : candidateBudget
+  }
+
+  private getProviderDialTimeoutMs(provider: C.DNTransportProvider): number | undefined {
+    const value = provider.dialTimeoutMs
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return Math.floor(value)
+    }
+    return undefined
+  }
+
+  private async dialCandidate(candidate: ConnectionCandidate, id: C.DeviceId, signal: AbortSignal, attemptTimeoutMs: number, provisional = false): Promise<DNManagedConnection> {
     if (this.activeDials >= this.options.limits.maxConcurrentDials) throw new DNError('RESOURCE_LIMIT', 'Concurrent dial limit exceeded')
     this.activeDials += 1
-    log.info('dial.start peer=%s provider=%j group=%j usage=%s', id, candidate.entry.ref.name, candidate.binding.group, candidate.binding.usage)
-    const remaining = Math.min(this.options.limits.dialTimeoutMs, Math.max(1, deadline - Date.now()))
+    const timeoutMs = Math.max(1, Math.floor(attemptTimeoutMs))
+    log.info('dial.start peer=%s provider=%j group=%j usage=%s timeoutMs=%d', id, candidate.entry.ref.name, candidate.binding.group, candidate.binding.usage, timeoutMs)
+    const attemptController = new AbortController()
+    let attemptTimedOut = false
+    const onParentAbort = () => attemptController.abort()
+    if (signal.aborted) {
+      attemptController.abort()
+    } else {
+      signal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const attemptTimer = setTimeout(() => {
+      attemptTimedOut = true
+      attemptController.abort()
+    }, timeoutMs)
     try {
-      const dialPromise = candidate.entry.provider.dial(candidate.endpoint, {
-        signal,
-        timeoutMs: remaining,
-        localIdentity: this.options.identity.getIdentity(),
-        expectedPeer: id,
-        binding: candidate.binding,
-      })
-      const carrier = await this.withTimeout(dialPromise, Date.now() + remaining, signal, (late) => late.abort(new Error('Dial completed after timeout')))
+      let carrier: C.DNTransportConnection
+      try {
+        const dialPromise = candidate.entry.provider.dial(candidate.endpoint, {
+          signal: attemptController.signal,
+          timeoutMs,
+          localIdentity: this.options.identity.getIdentity(),
+          expectedPeer: id,
+          binding: candidate.binding,
+        })
+        carrier = await this.withTimeout(dialPromise, Date.now() + timeoutMs, signal, (late) => late.abort(new Error('Dial completed after timeout')))
+      } catch (error) {
+        attemptController.abort()
+        if (attemptTimedOut && !signal.aborted && !this.options.signal.aborted && !this.stopped) {
+          throw new DNError('CONNECT_TIMEOUT', `Dial timed out after ${timeoutMs}ms on provider ${candidate.entry.ref.name}`, { cause: error })
+        }
+        throw error
+      } finally {
+        clearTimeout(attemptTimer)
+      }
       if (this.stopped || this.options.signal.aborted || signal.aborted || !this.options.providers.isCurrent(candidate.entry.ref)) {
         carrier.abort(new Error('Transport provider is no longer active'))
         throw new DNError(signal.aborted ? 'CANCELLED' : 'PROVIDER_UNAVAILABLE', 'Dial completed after its owner stopped')
       }
       return await this.admit(candidate.entry, carrier, 'outbound', signal, { deviceId: id, binding: candidate.binding }, provisional)
     } finally {
+      clearTimeout(attemptTimer)
+      signal.removeEventListener('abort', onParentAbort)
       this.activeDials -= 1
     }
   }

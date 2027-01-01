@@ -77,6 +77,10 @@ export class DNTcpTransportProvider implements C.DNTransportProvider {
     this.capabilities = options.capabilities
   }
 
+  get dialTimeoutMs(): number {
+    return this.options.dialTimeoutMs
+  }
+
   canDial(endpoint: C.DNDeviceEndpoint): boolean {
     if (endpoint.transport !== this.type) return false
     if (this.options.allowEndpoint) return this.options.allowEndpoint(endpoint.address)

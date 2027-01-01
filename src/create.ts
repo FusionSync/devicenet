@@ -17,7 +17,7 @@ export const DEFAULT_NETWORK_LIMITS: DNNetworkLimits = {
   maxEndpointsPerDevice: 8,
   maxProtocolLength: 64,
   maxGroupLength: 64,
-  dialTimeoutMs: 10_000,
+  dialTimeoutMs: 20_000,
   admissionTimeoutMs: 10_000,
   openChannelTimeoutMs: 10_000,
   closeTimeoutMs: 5_000,
