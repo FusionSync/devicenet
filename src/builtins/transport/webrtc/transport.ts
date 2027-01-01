@@ -7,6 +7,7 @@ import type * as C from '../../../contracts/index.js'
 import { DNError } from '../../../errors.js'
 import { deriveDeviceId } from '../../../internal/identity.js'
 import type { DNSignalingExchange, DNSignalingMessage } from '../../../utilities/signaling/types.js'
+import { installDerpStunCompat, withDerpStunCompatDisabled } from './stun-compat.js'
 
 const SPKI_PREFIX = Uint8Array.from([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00])
 const MAX_MESSAGE = 64 * 1024
@@ -27,6 +28,15 @@ export interface DNWebRTCTransportProviderOptions {
   readonly maxBufferedBytes?: number
   readonly maxPendingNegotiations?: number
   readonly signalingName?: string
+  /**
+   * Append standard RFC 5389 `SOFTWARE = "tailnode"` and CRC32 `FINGERPRINT`
+   * attributes to outbound unauthenticated STUN Binding Requests so Tailscale
+   * `derper` built-in STUN servers respond cleanly while staying 100% compatible
+   * with standard RFC 5389 STUN servers (such as `coturn` or Google STUN).
+   *
+   * Defaults to `true`.
+   */
+  readonly derpStunCompat?: boolean
 }
 
 type Hello = { kind: 'hello'; nonce: string; id: string; publicKey: string; group: string; usage: C.ConnectionUsage; fingerprint: string; signature: string }
@@ -41,6 +51,7 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
   readonly type: C.TransportType
   readonly capabilities: C.DNTransportCapabilities = { multiplex: true, dedicated: true }
   private readonly options: DNWebRTCTransportProviderOptions
+  private readonly derpStunCompat: boolean
   private iceServers: NonNullable<RTCPeerConnectionConfig['iceServers']>
   private iceTransportPolicy: 'all' | 'relay' | undefined
   context: C.DNTransportContext | undefined
@@ -52,6 +63,10 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
 
   constructor(options: DNWebRTCTransportProviderOptions) {
     this.options = options
+    this.derpStunCompat = options.derpStunCompat ?? true
+    if (this.derpStunCompat) {
+      installDerpStunCompat()
+    }
     this.iceServers = options.iceServers ? [...options.iceServers] : []
     this.iceTransportPolicy = options.iceTransportPolicy
     this.name = options.name
@@ -162,13 +177,22 @@ export class DNWebRTCTransportProvider implements C.DNTransportProvider {
     }
   }
   private createPeerConnection(): RTCPeerConnection {
-    return new RTCPeerConnection({
+    const config: Partial<RTCPeerConnectionConfig> = {
       iceServers: this.iceServers,
       iceUseDefaultStunServer: false,
       iceUseIpv6: false,
       ...(this.iceTransportPolicy === undefined ? {} : { iceTransportPolicy: this.iceTransportPolicy }),
       ...(this.options.iceInterfaceAddresses === undefined ? {} : { iceInterfaceAddresses: this.options.iceInterfaceAddresses }),
-    })
+    }
+    if (this.derpStunCompat) {
+      installDerpStunCompat()
+      return new RTCPeerConnection(config)
+    }
+    const pc = withDerpStunCompatDisabled(() => new RTCPeerConnection(config))
+    const originalSetLocalDescription = pc.setLocalDescription.bind(pc)
+    pc.setLocalDescription = ((...args: Parameters<RTCPeerConnection['setLocalDescription']>) =>
+      withDerpStunCompatDisabled(() => originalSetLocalDescription(...args))) as RTCPeerConnection['setLocalDescription']
+    return pc
   }
 
   private async handleSignal(message: DNSignalingMessage): Promise<void> {

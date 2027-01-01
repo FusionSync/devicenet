@@ -113,7 +113,22 @@ To restrict relay access to authorized devices in multi-tenant or internet-facin
       - -c=/var/lib/derper/derper.key
 ```
 
-> **Note on built-in STUN**: Tailscale `derper`'s STUN listener implements RFC 5389 amplification protection and expects `SOFTWARE` (`0x8022`) and `FINGERPRINT` (`0x8028`) attributes in STUN Binding Requests.
+> **Built-in STUN compatibility (`derpStunCompat`)**: Tailscale `derper`'s STUN listener implements RFC 5389 amplification protection and expects `SOFTWARE` (`0x8022`) and CRC32 `FINGERPRINT` (`0x8028`) attributes in STUN Binding Requests, and its dual-stack listener can return IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) in `XOR-MAPPED-ADDRESS`. By default (`derpStunCompat: true`), `DNWebRTCTransportProvider` automatically appends `SOFTWARE = "tailnode"` and a valid `FINGERPRINT` to outbound unauthenticated STUN Binding Requests and unmaps IPv4-mapped IPv6 reflexive addresses to standard IPv4, while leaving authenticated ICE connectivity checks (`MESSAGE-INTEGRITY`), TURN requests, and standard RFC 5389 STUN servers (`coturn`, Google STUN, etc.) untouched and 100% compatible. This allows a single `derper` container to serve both `/derp` relay traffic and built-in STUN NAT traversal out of the box:
+>
+> ```ts
+> import { DNWebRTCTransportProvider } from 'devicenet/builtins'
+>
+> const webrtc = new DNWebRTCTransportProvider({
+>   name: 'webrtc',
+>   type: 'webrtc',
+>   signaling,
+>   iceServers: [{ urls: 'stun:10.0.10.20:3478' }],
+>   // Enabled by default; set to false only if you need raw bare STUN Binding Requests:
+>   derpStunCompat: true,
+> })
+> ```
+>
+> If you instantiate `werift`'s `RTCPeerConnection` directly outside `DNWebRTCTransportProvider`, call `installDerpStunCompat()` from `devicenet/builtins` once at startup.
 
 ## Reverse Proxy Configuration (IP-Only, Zero Domain Required)
 
